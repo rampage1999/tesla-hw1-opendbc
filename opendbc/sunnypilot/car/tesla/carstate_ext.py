@@ -44,10 +44,15 @@ class CarStateExt:
 
     cp_ap_party = can_parsers[Bus.ap_party]
 
-    try:
-      # legacy platforms (Model S/X HW1-HW3) may not carry DI_state/DAS_status on the
-      # party bus; skip speed-limit extraction instead of crashing carstate
+    # Speed-limit extraction: HW1-HW3 legacy may have DI_state on chassis, not party
+    if "DI_state" in self.can_define.dv:
       speed_units = self.can_define.dv["DI_state"]["DI_speedUnits"].get(int(cp_party.vl["DI_state"]["DI_speedUnits"]), None)
+    else:
+      # HW3 Model S/X: DI_state is only in the chassis DBC, where update_legacy reads it too
+      cp_chassis = can_parsers[Bus.chassis]
+      speed_units = self.can_defines["DI_state"]["DI_speedUnits"].get(int(cp_chassis.vl["DI_state"]["DI_speedUnits"]), None)
+    
+    try:
       speed_limit = cp_ap_party.vl["DAS_status"]["DAS_fusedSpeedLimit"]
       if self.can_define.dv["DAS_status"]["DAS_fusedSpeedLimit"].get(int(speed_limit), None) in ["NONE", "UNKNOWN_SNA"]:
         ret_sp.speedLimit = 0
