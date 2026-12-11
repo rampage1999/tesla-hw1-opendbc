@@ -15,6 +15,7 @@ static bool tesla_legacy_stock_aeb = false;
 // TODO: Only LKAS (non-emergency) is currently supported since we've only seen it
 static bool tesla_legacy_stock_lkas = false;
 static bool tesla_legacy_stock_lkas_prev = false;
+static bool tesla_legacy_das_control_sent = false;  // openpilot has sent a valid DAS_control since init (HW1 long)
 
 static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
 
@@ -165,6 +166,11 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
     tx = false;
   }
 
+  // Once openpilot is sending DAS_control, the stock one can be blocked without a gap (see the fwd hook)
+  if (tx && (msg->addr == das_control_msg)) {
+    tesla_legacy_das_control_sent = true;
+  }
+
   return tx;
 }
 
@@ -183,7 +189,11 @@ static bool tesla_legacy_fwd_hook(int bus_num, int addr) {
     }
 
     // DAS_control
-    if ((tesla_external_panda || tesla_hw1) && (addr == (int)das_control_msg) && !tesla_legacy_stock_aeb) {
+    // HW1: keep forwarding the stock DAS_control until openpilot sends its own. Blocking it as soon as the
+    // relay switches leaves the car without DAS_control until openpilot's first frame; a gap of ~250 ms
+    // or more makes the AP1 ECU latch an AEB fault (DAS_w009) until the car restarts.
+    bool das_control_replaced = !tesla_hw1 || tesla_legacy_das_control_sent;
+    if ((tesla_external_panda || tesla_hw1) && (addr == (int)das_control_msg) && !tesla_legacy_stock_aeb && das_control_replaced) {
       block_msg = true;
     }
   }
@@ -205,6 +215,7 @@ static safety_config tesla_legacy_init(uint16_t param) {
 
   // Initialize state variables
   tesla_legacy_stock_aeb = false;
+  tesla_legacy_das_control_sent = false;
   tesla_legacy_stock_lkas = false;
   tesla_legacy_stock_lkas_prev = false;
   chassis_bus = 0U;

@@ -189,8 +189,30 @@ class TestTeslaLegacyHW1(TeslaLegacyTestBase):
     # openpilot must see EAC monitor and its own steering cmd is blocked from the car bus
     self.assertEqual(self._fwd(2, MSG_APS_eacMonitor), 0)     # not blocked on HW1 (allowed = dest bus 0)
     self.assertEqual(self._fwd(2, MSG_DAS_steeringControl), -1)
-    self.assertEqual(self._fwd(2, MSG_DAS_control_hw1), -1)   # we replace it
+    # HW1: stock DAS_control keeps forwarding until openpilot sends its own (no AEB-fault gap)
+    self.assertEqual(self._fwd(2, MSG_DAS_control_hw1), 0)
     self.assertEqual(self._fwd(0, MSG_EPAS_sysStatus), 2)     # allowed = dest bus 2
+
+  def test_fwd_hook_hw1_blocks_das_control_after_first_send(self):
+    # the car must never go without DAS_control: the AP1 ECU latches an AEB fault (DAS_w009) after a ~250 ms gap
+    self.safety.set_controls_allowed(True)
+    self._advance()
+    # a valid DAS_control from openpilot goes out ...
+    self.assertTrue(self._tx(das_control_hw1_msg()))
+    # ... and from then on the stock one is blocked
+    self.assertEqual(self._fwd(2, MSG_DAS_control_hw1), -1)
+
+    # a rejected frame doesn't count (AEB event)
+    self._reinit()
+    self.assertFalse(self._tx(das_control_hw1_msg(aeb_event=1)))
+    self.assertEqual(self._fwd(2, MSG_DAS_control_hw1), 0)
+
+  def test_fwd_hook_hw2_unaffected(self):
+    # HW2 without external panda never intercepts DAS_control
+    self._reinit()
+    self.safety.set_safety_hooks(SAFETY_TESLA_LEGACY, TESLA_FLAG_HW2)
+    self.safety.init_tests()
+    self.assertEqual(self._fwd(2, MSG_DAS_control_pt), 0)
 
 
 class TestTeslaLegacyHW2(TeslaLegacyTestBase):
