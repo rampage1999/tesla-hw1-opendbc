@@ -21,6 +21,7 @@ class CarState(CarStateBase, CarStateExt):
     self._blindspot = LegacyBlindspot()
     self._blindspot_t = None
     self._prev_stalk_lvr = 0
+    self._stalk_button_events = []
     CarStateBase.__init__(self, CP, CP_SP)
     CarStateExt.__init__(self, CP, CP_SP)
     self.can_define = CANDefine(DBC[CP.carFingerprint][Bus.party])
@@ -232,7 +233,7 @@ class CarState(CarStateBase, CarStateExt):
     # Cruise stalk (tip / full tip / pull / push)
     try:
       stalk_lvr = int(cp_chassis.vl["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"])
-      ret.buttonEvents = stalk_button_events(stalk_lvr, self._prev_stalk_lvr)
+      self._stalk_button_events = stalk_button_events(stalk_lvr, self._prev_stalk_lvr)
       self._prev_stalk_lvr = stalk_lvr
     except KeyError:
       pass

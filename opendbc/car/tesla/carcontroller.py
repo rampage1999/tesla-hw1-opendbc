@@ -11,6 +11,8 @@ from opendbc.car.tesla.teslacan_legacy import TeslaCANRaven
 from opendbc.car.tesla.values import CarControllerParams, CANBUS, LEGACY_CARS, CAR
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.sunnypilot.car.tesla.coop_steering import CoopSteeringCarController
+from opendbc.sunnypilot.car.tesla.set_speed_follow import SetSpeedFollowController
+from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 
 
 def get_safety_CP():
@@ -27,6 +29,9 @@ class CarController(CarControllerBase, CoopSteeringCarController):
     self.apply_angle_last = 0
     self.packer = CANPacker(dbc_names[Bus.party])
     self.tesla_can = TeslaCAN(CP, self.packer)
+    self.set_speed_follow = None
+    if CP_SP.flags & TeslaFlagsSP.SET_SPEED_FOLLOW:
+      self.set_speed_follow = SetSpeedFollowController(CANPacker(dbc_names[Bus.party]))
 
     # Vehicle model used for lateral limiting
     self.VM = VehicleModel(get_safety_CP())
@@ -109,6 +114,8 @@ class CarController(CarControllerBase, CoopSteeringCarController):
           can_sends.append(self.tesla_can.create_longitudinal_command(13, 0, cntr, CS.out.vEgo, False))
 
     # TODO: HUD control
+    if self.set_speed_follow is not None:
+      can_sends.extend(self.set_speed_follow.update(CC_SP.intelligentCruiseButtonManagement, CS))
     new_actuators = actuators.as_builder()
     new_actuators.steeringAngleDeg = self.apply_angle_last
 

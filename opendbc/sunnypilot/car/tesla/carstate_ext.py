@@ -11,6 +11,7 @@ Tesla HW1 additions ported from P6g9YHK6/SunnyPilot-TeslaHW1 (MIT):
 
 All read-only: nothing here is sent to the car.
 """
+import copy
 import math
 from enum import StrEnum
 
@@ -23,6 +24,11 @@ from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 ButtonType = structs.CarState.ButtonEvent.Type
 
 FOLLOW_DISTANCE = {0: 1, 33: 2, 66: 3, 100: 4, 133: 5, 166: 6, 200: 7}  # STW_ACTN_RQ.DTR_Dist_Rq, 255 is SNA
+
+STALK_FWD = 1  # STW_ACTN_RQ.SpdCtrlLvr_Stat: push away
+STALK_RWD = 2  # pull
+STALK_UP = (4, 16)    # UP_2ND (to the next 5), UP_1ST (+1)
+STALK_DOWN = (8, 32)  # DN_2ND, DN_1ST
 
 HW1_CARS = (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1)
 CAR_GPS_MAX_AGE_S = 3.  # both messages arrive at about 1Hz
@@ -48,6 +54,18 @@ class CarStateExt:
     self.CP_SP = CP_SP
 
     self.active_touch_points = 0
+    self.stalk_fwd_prev = False
+    self.stalk_rwd_prev = False
+    self.stalk_pull_pressed = False
+    self.side_button_prev: int | None = None
+    self.lkas_pressed_prev = False
+
+    # set speed follow: the latest real stalk frame, which a press copies, and the car's speed units
+    self.stw_actn_rq: dict[str, float] = {}
+    self.stw_actn_rq_ts = 0
+    self.speed_units: str | None = None
+    self.stalk_up_prev = False
+    self.stalk_down_prev = False
 
     # blind spots, per side: last sensor frame time seen, close frames in a row, last time it was confirmed
     self.bsm_frame_ts = {side: 0 for side in BSM_SENSORS}
@@ -100,7 +118,48 @@ class CarStateExt:
     heading_fresh = heading_ts != 0 and (now - heading_ts) * 1e-9 <= CAR_GPS_MAX_AGE_S
     ret_sp.carGpsBearing = cp_chassis.vl["UI_gpsVehicleSpeed"]["UI_gpsVehicleHeading"] if heading_fresh else -1.
 
+  def update_mads_stalk(self, ret: structs.CarState, cp_chassis: CANParser) -> list[structs.CarState.ButtonEvent]:
+    # HW1 stalk scheme, must match the panda (tesla_legacy.h):
+    # - steering on (lkas): a fresh pull while cruise is engaged, or a press of the side button, which flips
+    #   VSL_Enbl_Rq on every press. A pull with cruise off only engages cruise, without steering.
+    # - everything off (cancel): pushing the stalk away
+    stw = cp_chassis.vl["STW_ACTN_RQ"]
+    lever = int(stw["SpdCtrlLvr_Stat"])
+    stalk_fwd = lever == STALK_FWD
+    stalk_rwd = lever == STALK_RWD
+
+    if not stalk_rwd:
+      self.stalk_pull_pressed = False
+    elif not self.stalk_rwd_prev and ret.cruiseState.enabled:
+      self.stalk_pull_pressed = True
+    self.stalk_rwd_prev = stalk_rwd
+
+    side_button = int(stw["VSL_Enbl_Rq"])
+    side_pressed = self.side_button_prev is not None and side_button != self.side_button_prev
+    self.side_button_prev = side_button
+
+    lkas_pressed = self.stalk_pull_pressed or side_pressed
+    events = [*create_button_events(lkas_pressed, self.lkas_pressed_prev, {True: ButtonType.lkas}),
+              *create_button_events(stalk_fwd, self.stalk_fwd_prev, {True: ButtonType.cancel})]
+    self.lkas_pressed_prev = lkas_pressed
+    self.stalk_fwd_prev = stalk_fwd
+    return events
+
+  def update_set_speed_stalk(self, cp_chassis: CANParser) -> list[structs.CarState.ButtonEvent]:
+    self.stw_actn_rq = copy.copy(cp_chassis.vl["STW_ACTN_RQ"])
+    self.stw_actn_rq_ts = cp_chassis.ts_nanos["STW_ACTN_RQ"]["MC_STW_ACTN_RQ"]
+
+    # the driver's own set speed presses, so the follower can step aside
+    lever = int(self.stw_actn_rq["SpdCtrlLvr_Stat"])
+    up, down = lever in STALK_UP, lever in STALK_DOWN
+    events = [*create_button_events(up, self.stalk_up_prev, {True: ButtonType.accelCruise}),
+              *create_button_events(down, self.stalk_down_prev, {True: ButtonType.decelCruise})]
+    self.stalk_up_prev, self.stalk_down_prev = up, down
+    return events
+
   def update(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser]) -> None:
+    button_events: list[structs.CarState.ButtonEvent] = []
+
     if self.CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS:
       cp_adas = can_parsers[Bus.adas]
 
@@ -116,8 +175,15 @@ class CarStateExt:
         finger_count = 5
 
       if finger_count is not None:
-        ret.buttonEvents = [*create_button_events(self.active_touch_points, prev_active_touch_points,
-                                                  {finger_count: ButtonType.lkas})]
+        button_events = create_button_events(self.active_touch_points, prev_active_touch_points,
+                                             {finger_count: ButtonType.lkas})
+
+    cp_chassis = can_parsers[Bus.chassis]
+    if self.CP_SP.flags & TeslaFlagsSP.MADS_STALK:
+      button_events = [*button_events, *self.update_mads_stalk(ret, cp_chassis)]
+    if self.CP_SP.flags & TeslaFlagsSP.SET_SPEED_FOLLOW:
+      button_events = [*button_events, *self.update_set_speed_stalk(cp_chassis)]
+
     cp_party = can_parsers[Bus.party]
 
     cp_ap_party = can_parsers[Bus.ap_party]
@@ -126,6 +192,7 @@ class CarStateExt:
       # legacy platforms (Model S/X HW1-HW3) may not carry DI_state/DAS_status on the
       # party bus; skip speed-limit extraction instead of crashing carstate
       speed_units = self.can_define.dv["DI_state"]["DI_speedUnits"].get(int(cp_party.vl["DI_state"]["DI_speedUnits"]), None)
+      self.speed_units = speed_units
       speed_limit = cp_ap_party.vl["DAS_status"]["DAS_fusedSpeedLimit"]
       if self.can_define.dv["DAS_status"]["DAS_fusedSpeedLimit"].get(int(speed_limit), None) in ["NONE", "UNKNOWN_SNA"]:
         ret_sp.speedLimit = 0
@@ -143,6 +210,8 @@ class CarStateExt:
       ret_sp.accFollowDistance = FOLLOW_DISTANCE.get(int(cp_chassis.vl["STW_ACTN_RQ"]["DTR_Dist_Rq"]), 0)
     if self.CP.carFingerprint in BSM_CARS:
       self.update_blind_spots(ret, can_parsers[Bus.chassis])
+
+    ret.buttonEvents = [*getattr(self, "_stalk_button_events", []), *button_events]
 
   @staticmethod
   def get_ap_party_messages(CP: structs.CarParams) -> list[tuple[str, float]]:

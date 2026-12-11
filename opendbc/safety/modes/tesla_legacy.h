@@ -11,6 +11,48 @@ static unsigned int di_torque1_msg = 0x106U;
 
 static bool tesla_legacy_stock_aeb = false;
 
+// sunnypilot: HW1 stalk (MADS_STALK) and set speed follow (SET_SPEED_FOLLOW), flag bits match TeslaSafetyFlagsSP
+#define TESLA_PARAM_SP_MADS_STALK 16
+#define TESLA_PARAM_SP_SET_SPEED_FOLLOW 32
+
+static bool tesla_legacy_mads_stalk = false;
+static bool tesla_legacy_set_speed_follow = false;
+static bool tesla_legacy_cruise_engaged = false;
+static bool tesla_legacy_stalk_rwd_prev = false;
+static bool tesla_legacy_stalk_pull_pressed = false;
+static bool tesla_legacy_side_button_seen = false;
+static bool tesla_legacy_side_button_prev = false;
+static bool tesla_legacy_wheel_disengage_prev = false;
+static uint8_t tesla_legacy_stw_last[8] = {0};  // the latest real STW_ACTN_RQ, which a set speed press must copy
+static bool tesla_legacy_stw_token = false;     // a real frame arrived and hasn't been followed by a press yet
+
+static uint8_t tesla_legacy_stw_crc(const uint8_t *dat) {
+  uint8_t crc = 0xFFU;  // CRC-8 SAE J1850 over bytes 0-6
+  for (int i = 0; i < 7; i++) {
+    crc = crc8_update(crc, dat[i], 0x1DU);
+  }
+  return crc ^ 0xFFU;
+}
+
+static bool tesla_legacy_stw_press_valid(const CANPacket_t *msg) {
+  const uint8_t lever = msg->data[0] & 0x3FU;
+  const bool lever_ok = (lever == 4U) || (lever == 8U) || (lever == 16U) || (lever == 32U);  // UP_2ND, DN_2ND, UP_1ST, DN_1ST
+  const bool driver_idle = (tesla_legacy_stw_last[0] & 0x3FU) == 0U;
+
+  bool same = (msg->data[0] & 0xC0U) == (tesla_legacy_stw_last[0] & 0xC0U);
+  for (int i = 1; i < 6; i++) {
+    same = same && (msg->data[i] == tesla_legacy_stw_last[i]);
+  }
+  same = same && ((msg->data[6] & 0x0FU) == (tesla_legacy_stw_last[6] & 0x0FU));
+
+  const uint8_t counter_next = ((tesla_legacy_stw_last[6] >> 4) + 1U) & 0x0FU;
+  const bool counter_ok = (msg->data[6] >> 4) == counter_next;
+  const bool crc_ok = msg->data[7] == tesla_legacy_stw_crc(msg->data);
+
+  return tesla_legacy_set_speed_follow && tesla_legacy_stw_token && controls_allowed && tesla_legacy_cruise_engaged &&
+         lever_ok && driver_idle && same && counter_ok && crc_ok;
+}
+
 // Only rising edges while controls are not allowed are considered for these systems:
 // TODO: Only LKAS (non-emergency) is currently supported since we've only seen it
 static bool tesla_legacy_stock_lkas = false;
@@ -29,7 +71,17 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
     const int eac_error_code = msg->data[2] >> 4;  // eacErrorCode
 
     // Disengage on normal user override, or if high angle rate fault from user overriding extremely quickly
-    steering_disengage = (hands_on_level >= 3) || ((eac_status == 0) && (eac_error_code == 9));
+    const bool wheel_disengage = (hands_on_level >= 3) || ((eac_status == 0) && (eac_error_code == 9));
+    if (tesla_legacy_mads_stalk) {
+      // HW1 stalk scheme: only steering ends, cruise stays
+      if (wheel_disengage && !tesla_legacy_wheel_disengage_prev) {
+        mads_exit_controls(MADS_DISENGAGE_REASON_STEERING_DISENGAGE);
+      }
+      tesla_legacy_wheel_disengage_prev = wheel_disengage;
+      steering_disengage = false;
+    } else {
+      steering_disengage = wheel_disengage;
+    }
   }
 
   // Vehicle speed (ESP_B: ESP_vehicleSpeed)
@@ -60,8 +112,35 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
                             (cruise_state == 6) ||  // PRE_FAULT
                             (cruise_state == 7);    // PRE_CANCEL
       vehicle_moving = cruise_state != 3; // STANDSTILL
+      tesla_legacy_cruise_engaged = cruise_engaged;
       pcm_cruise_check(cruise_engaged);
    }
+
+  // STW_ACTN_RQ: the latest real frame, which a set speed press must copy
+  if (tesla_legacy_set_speed_follow && (msg->bus == 0U) && (msg->addr == 0x45U)) {
+    for (int i = 0; i < 8; i++) {
+      tesla_legacy_stw_last[i] = msg->data[i];
+    }
+    tesla_legacy_stw_token = true;
+  }
+
+  // STW_ACTN_RQ: SpdCtrlLvr_Stat and VSL_Enbl_Rq (the side button)
+  if (tesla_legacy_mads_stalk && (msg->bus == 0U) && (msg->addr == 0x45U)) {
+    const bool stalk_rwd = (msg->data[0] & 0x3FU) == 2U;  // RWD (pull)
+    if (!stalk_rwd) {
+      tesla_legacy_stalk_pull_pressed = false;
+    } else if (!tesla_legacy_stalk_rwd_prev && tesla_legacy_cruise_engaged) {
+      tesla_legacy_stalk_pull_pressed = true;
+    }
+    tesla_legacy_stalk_rwd_prev = stalk_rwd;
+
+    const bool side_button = GET_BIT(msg, 6U);
+    const bool side_pressed = tesla_legacy_side_button_seen && (side_button != tesla_legacy_side_button_prev);
+    tesla_legacy_side_button_seen = true;
+    tesla_legacy_side_button_prev = side_button;
+
+    mads_button_press = (tesla_legacy_stalk_pull_pressed || side_pressed) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+  }
 
   if (msg->bus == 2U) {
     // DAS_control
@@ -161,6 +240,15 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
     violation |= longitudinal_accel_checks(raw_accel_min, TESLA_LONG_LIMITS);
   }
 
+  // STW_ACTN_RQ: set speed follow presses only
+  if (msg->addr == 0x45U) {
+    if (tesla_legacy_stw_press_valid(msg)) {
+      tesla_legacy_stw_token = false;
+    } else {
+      violation = true;
+    }
+  }
+
   if (violation) {
     tx = false;
   }
@@ -207,6 +295,18 @@ static safety_config tesla_legacy_init(uint16_t param) {
   tesla_legacy_stock_aeb = false;
   tesla_legacy_stock_lkas = false;
   tesla_legacy_stock_lkas_prev = false;
+  tesla_legacy_mads_stalk = tesla_hw1 && GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_MADS_STALK);
+  tesla_legacy_set_speed_follow = tesla_hw1 && GET_FLAG(current_safety_param_sp, TESLA_PARAM_SP_SET_SPEED_FOLLOW);
+  tesla_legacy_cruise_engaged = false;
+  tesla_legacy_stalk_rwd_prev = false;
+  tesla_legacy_stalk_pull_pressed = false;
+  tesla_legacy_side_button_seen = false;
+  tesla_legacy_side_button_prev = false;
+  tesla_legacy_wheel_disengage_prev = false;
+  tesla_legacy_stw_token = false;
+  for (int i = 0; i < 8; i++) {
+    tesla_legacy_stw_last[i] = 0U;
+  }
   chassis_bus = 0U;
   di_torque1_msg = 0x106U;
 
@@ -226,6 +326,7 @@ static safety_config tesla_legacy_init(uint16_t param) {
   static const CanMsg TESLA_TX_LEGACY_HW1_MSGS[] = {
     {0x488, 0, 4, .check_relay = true, .disable_static_blocking = true},  // DAS_steeringControl
     {0x2b9, 0, 8, .check_relay = true, .disable_static_blocking = true},  // DAS_control
+    {0x45, 0, 8, .check_relay = false},                                   // STW_ACTN_RQ (set speed follow)
   };
 
   // Determine configuration based on hardware type
@@ -258,8 +359,23 @@ static safety_config tesla_legacy_init(uint16_t param) {
       {.msg = {{0x368, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DI_state
       {.msg = {{0x488, 2, 4, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_steeringControl
     };
+    static RxCheck tesla_legacy_hw1_stalk_rx_checks[] = {
+      {.msg = {{0x108, 0, 8, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},  // DI_torque1
+      {.msg = {{0x2b9, 2, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_control
+      {.msg = {{0x370, 0, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // EPAS_sysStatus (25hz)
+      {.msg = {{0x155, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // ESP_private1
+      {.msg = {{0x20a, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // BrakeMessage
+      {.msg = {{0x368, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DI_state
+      {.msg = {{0x488, 2, 4, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_steeringControl
+      // the stalk is only an input, so don't let a missing STW_ACTN_RQ block engaging
+      {.msg = {{0x45, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true, .ignore_frequency_check = true}, { 0 }, { 0 }}},   // STW_ACTN_RQ
+    };
     di_torque1_msg = 0x108U;
-    ret = BUILD_SAFETY_CFG(tesla_legacy_hw1_rx_checks, TESLA_TX_LEGACY_HW1_MSGS);
+    if (tesla_legacy_mads_stalk || tesla_legacy_set_speed_follow) {
+      ret = BUILD_SAFETY_CFG(tesla_legacy_hw1_stalk_rx_checks, TESLA_TX_LEGACY_HW1_MSGS);
+    } else {
+      ret = BUILD_SAFETY_CFG(tesla_legacy_hw1_rx_checks, TESLA_TX_LEGACY_HW1_MSGS);
+    }
   } else {
     // Default case: HW2
     static RxCheck tesla_legacy_hw2_rx_checks[] = {
