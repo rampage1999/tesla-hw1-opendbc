@@ -1101,3 +1101,23 @@ VAL_ 1160 DAS_steeringControlType 1 "ANGLE_CONTROL" 3 "DISABLED" 0 "NONE" 2 "RES
 VAL_ 1160 DAS_steeringHapticRequest 1 "ACTIVE" 0 "IDLE" ;
 
 
+
+BO_ 526 PARK_sdiFront: 8 PARK
+ SG_ PARK_sdiFrontLeftCorner : 0|9@1+ (1,0) [0|511] "cm" DAS,GTW
+ SG_ PARK_sdiFrontLeft : 9|9@1+ (1,0) [0|511] "cm" DAS,GTW
+ SG_ PARK_sdiFrontLeftCenter : 18|9@1+ (1,0) [0|511] "cm" DAS,GTW
+ SG_ PARK_sdiFrontRightCenter : 27|9@1+ (1,0) [0|511] "cm" DAS,GTW
+ SG_ PARK_sdiFrontRight : 36|9@1+ (1,0) [0|511] "cm" DAS,GTW
+ SG_ PARK_sdiFrontRightCorner : 45|9@1+ (1,0) [0|511] "cm" DAS,GTW
+ SG_ PARK_sdiFrontCounter : 54|2@1+ (1,0) [0|3] "" DAS,GTW
+ SG_ PARK_sdiFrontChecksum : 56|8@1+ (1,0) [0|255] "" DAS,GTW
+
+BO_ 558 PARK_sdiRear: 8 PARK
+ SG_ PARK_sdiRearRightCorner : 0|9@1+ (1,0) [0|511] "cm" DAS,GTW
+ SG_ PARK_sdiRearRight : 9|9@1+ (1,0) [0|511] "cm" DAS,GTW
+ SG_ PARK_sdiRearRightCenter : 18|9@1+ (1,0) [0|511] "cm" DAS,GTW
+ SG_ PARK_sdiRearLeftCenter : 27|9@1+ (1,0) [0|511] "cm" DAS,GTW
+ SG_ PARK_sdiRearLeft : 36|9@1+ (1,0) [0|511] "cm" DAS,GTW
+ SG_ PARK_sdiRearLeftCorner : 45|9@1+ (1,0) [0|511] "cm" DAS,GTW
+ SG_ PARK_sdiRearCounter : 54|2@1+ (1,0) [0|3] "" DAS,GTW
+ SG_ PARK_sdiRearChecksum : 56|8@1+ (1,0) [0|255] "" DAS,GTW
