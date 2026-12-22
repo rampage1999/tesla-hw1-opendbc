@@ -1,12 +1,5 @@
 > **Fork notice:** This repository is a fork of [commaai/opendbc](https://github.com/commaai/opendbc), used as a submodule by [sunnypilot](https://github.com/sunnyhaibin/sunnypilot). Built for the purpose of adding **Tesla Hardware 1** support.
 
-**Branch `tesla-hw1-port`** (this fork's working branch, pinned `ae1901e9`) carries the Tesla HW1
-(Model S/X 2012–2016) port: `teslaLegacy` safety mode, legacy car interfaces, DBC, fingerprints and
-tests. It is the submodule pinned by the metarepo
-[rampage1999/tesla-hw1-port](https://github.com/rampage1999/tesla-hw1-port) — see that repo's
-[`README-PORT.md`](https://github.com/rampage1999/tesla-hw1-port/blob/tesla-hw1-port/README-PORT.md)
-for install steps and verified deployment status.
-
 <div align="center" style="text-align: center;">
 
 <h1>opendbc</h1>
@@ -117,6 +110,10 @@ Start off by recording a route with lots of interesting events: enable LKAS and 
 #### Longitudinal
 
 Use the [longitudinal maneuvers](https://github.com/commaai/openpilot/tree/master/tools/longitudinal_maneuvers) report to evaluate your car's longitudinal control and tune it.
+
+### Validation
+
+Before submitting a port, go through the [car porting checklist](docs/CAR_PORTING_CHECKLIST.md).
 
 ## Contributing
 

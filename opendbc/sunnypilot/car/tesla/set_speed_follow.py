@@ -22,7 +22,7 @@ SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
 UP_5, DN_5, UP_1, DN_1 = 4, 8, 16, 32  # SpdCtrlLvr_Stat
 STW_ACTN_RQ_ADDR = 0x45
 
-MIN_PRESS_INTERVAL_NS = 300_000_000  # let the set speed update before deciding the next press
+MIN_PRESS_INTERVAL_NS = 200_000_000  # let the set speed update before deciding the next press
 PRESS_TIMEOUT_NS = 1_000_000_000     # a press the car didn't act on
 MAX_IGNORED_PRESSES = 3              # then stop until the target changes (e.g. below the car's minimum set speed)
 

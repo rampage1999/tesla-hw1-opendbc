@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import random
 import unittest
 import numpy as np
 
@@ -9,10 +8,11 @@ from opendbc.car.tesla.values import CarControllerParams, TeslaSafetyFlags, Tesl
 from opendbc.car.tesla.carcontroller import get_safety_CP
 from opendbc.car.structs import CarParams
 from opendbc.car.vehicle_model import VehicleModel
-from opendbc.can import CANDefine
+from opendbc.can import CANDefine, CANPacker
+from opendbc.car.tesla.teslacan_legacy import TeslaCANRaven
 import opendbc.safety.tests.common as common
 from opendbc.safety.tests.libsafety import libsafety_py
-from opendbc.safety.tests.common import CANPackerSafety, MAX_SPEED_DELTA, MAX_WRONG_COUNTERS, away_round, round_speed
+from opendbc.safety.tests.common import CANPackerSafety, away_round, round_speed, speeds_within_delta
 
 from opendbc.sunnypilot.car.tesla.values import TeslaSafetyFlagsSP
 
@@ -24,9 +24,14 @@ def round_angle(apply_angle, can_offset=0):
   # 0.49999_ == 0.5
   rnd_offset = 1e-5 if apply_angle >= 0 else -1e-5
   return away_round(apply_angle_can + rnd_offset) * 0.1 - 1638.35
+
+
+TESLA_DBC = "tesla_model3_party"
+
+
 class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, common.LongitudinalAccelSafetyTest):
 
-  DBC = "tesla_model3_party"
+  DBC = TESLA_DBC
   SAFETY_MODEL = CarParams.SafetyModel.tesla
 
   RELAY_MALFUNCTION_ADDRS = {0: (MSG_DAS_steeringControl, MSG_APS_eacMonitor)}
@@ -34,17 +39,10 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
   TX_MSGS = [[MSG_DAS_steeringControl, 0], [MSG_APS_eacMonitor, 0], [MSG_DAS_Control, 0]]
 
   STANDSTILL_THRESHOLD = 0.1
-  GAS_PRESSED_THRESHOLD = 3
 
   # Angle control limits
   STEER_ANGLE_MAX = 360  # deg
   DEG_TO_CAN = 10
-
-  # Tesla uses get_max_angle_delta_vm and get_max_angle_vm for real lateral accel and jerk limits
-  # TODO: integrate this into AngleSteeringSafetyTest
-  ANGLE_RATE_BP = None
-  ANGLE_RATE_UP = None
-  ANGLE_RATE_DOWN = None
 
   # Real time limits
   LATERAL_FREQUENCY = 50  # Hz
@@ -62,7 +60,7 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
   def setUp(self):
     super().setUp()
     self.VM = VehicleModel(get_safety_CP())
-    self.define = CANDefine(self.DBC)
+    self.define = CANDefine(TESLA_DBC)
     self.acc_states = {d: v for v, d in self.define.dv["DAS_control"]["DAS_accState"].items()}
     self.autopark_states = {d: v for v, d in self.define.dv["DI_state"]["DI_autoparkState"].items()}
     self.active_autopark_states = [self.autopark_states[s] for s in ('ACTIVE', 'COMPLETE', 'SELFPARK_STARTED')]
@@ -85,23 +83,26 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
               "EPAS3S_eacStatus": eac_status, "EPAS3S_eacErrorCode": eac_error_code}
     return self.packer.make_can_msg_safety("EPAS3S_sysStatus", 0, values)
 
-  def _user_brake_msg(self, brake, quality_flag: bool = True):
+  def _user_brake_msg(self, brake):
     values = {"ESP_driverBrakeApply": 2 if brake else 1}
-    if not quality_flag:
-      values["ESP_driverBrakeApply"] = random.choice((0, 3))  # NotInit_orOff, Faulty_SNA
     return self.packer.make_can_msg_safety("ESP_status", 0, values)
+
+  # ESP_driverBrakeApply 0 is NotInit_orOff, 3 is Faulty_SNA
+  RX_QUALITY_FLAGS = {
+    "ESP_B": {"ESP_wheelSpeedsQF": (1,)},
+    "ESP_status": {"ESP_driverBrakeApply": (1, 2)},
+  }
 
   def _speed_msg(self, speed):
     values = {"DI_vehicleSpeed": speed * 3.6}
     return self.packer.make_can_msg_safety("DI_speed", 0, values)
 
-  def _speed_msg_2(self, speed, quality_flag=True):
-    values = {"ESP_vehicleSpeed": speed * 3.6, "ESP_wheelSpeedsQF": quality_flag}
+  def _speed_msg_2(self, speed):
+    values = {"ESP_vehicleSpeed": speed * 3.6, "ESP_wheelSpeedsQF": 1}
     return self.packer.make_can_msg_safety("ESP_B", 0, values)
 
-  def _vehicle_moving_msg(self, speed: float, quality_flag=True):
-    values = {"ESP_vehicleStandstillSts": 1 if speed <= self.STANDSTILL_THRESHOLD else 0,
-              "ESP_wheelSpeedsQF": quality_flag}
+  def _vehicle_moving_msg(self, speed: float):
+    values = {"ESP_vehicleStandstillSts": 1 if speed <= self.STANDSTILL_THRESHOLD else 0, "ESP_wheelSpeedsQF": 1}
     return self.packer.make_can_msg_safety("ESP_B", 0, values)
 
   def _user_gas_msg(self, gas):
@@ -131,42 +132,6 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
     # For common.LongitudinalAccelSafetyTest
     return self._long_control_msg(10, accel_limits=(accel, max(accel, 0)))
 
-  def test_rx_hook(self):
-    # counter check
-    for msg_type in ("angle", "long", "speed", "speed_2"):
-      # send multiple times to verify counter checks
-      for i in range(10):
-        if msg_type == "angle":
-          msg = self._angle_cmd_msg(0, True, bus=2)
-        elif msg_type == "long":
-          msg = self._long_control_msg(0, bus=2)
-        elif msg_type == "speed":
-          msg = self._speed_msg(0)
-        elif msg_type == "speed_2":
-          msg = self._speed_msg_2(0)
-
-        should_rx = i >= 5
-        if not should_rx:
-          # mess with checksums
-          if msg_type == "angle":
-            msg[0].data[3] = 0
-          elif msg_type == "long":
-            msg[0].data[7] = 0
-          elif msg_type == "speed":
-            msg[0].data[0] = 0
-          elif msg_type == "speed_2":
-            msg[0].data[7] = 0
-
-        self.safety.set_controls_allowed(True)
-        self.assertEqual(should_rx, self._rx(msg))
-        self.assertEqual(should_rx, self.safety.get_controls_allowed())
-
-      # Send static counters
-      for i in range(MAX_WRONG_COUNTERS + 1):
-        should_rx = i + 1 < MAX_WRONG_COUNTERS
-        self.assertEqual(should_rx, self._rx(msg))
-        self.assertEqual(should_rx, self.safety.get_controls_allowed())
-
   def test_vehicle_speed_measurements(self):
     # OVERRIDDEN: 79.1667 is the max speed in m/s
     self._common_measurement_test(self._speed_msg, 0, 285 / 3.6, 1,
@@ -187,20 +152,8 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
         self.safety.set_controls_allowed(True)
         self.assertTrue(self._rx(self._speed_msg_2(speed_2)))
 
-        within_delta = abs(speed - speed_2) <= MAX_SPEED_DELTA
+        within_delta = speeds_within_delta(speed, speed_2)
         self.assertEqual(self.safety.get_controls_allowed(), within_delta)
-
-    # Test ESP_B quality flag
-    for quality_flag in (True, False):
-      self.safety.set_controls_allowed(True)
-      self.assertTrue(self._rx(self._speed_msg(0)))
-      self.assertEqual(quality_flag, self._rx(self._speed_msg_2(0, quality_flag=quality_flag)))
-      self.assertEqual(quality_flag, self.safety.get_controls_allowed())
-
-  def test_user_brake_quality_flag(self):
-    for quality_flag in (True, False):
-      msg = self._user_brake_msg(True, quality_flag=quality_flag)
-      self.assertEqual(quality_flag, self._rx(msg))
 
   def test_steering_wheel_disengage(self):
     # Tesla disengages when the user forcibly overrides the locked-in angle steering control
@@ -220,6 +173,12 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
           self.assertTrue(self._rx(self._angle_meas_msg(0, hands_on_level=0, eac_status=1, eac_error_code=0)))
           self.assertNotEqual(should_disengage, self.safety.get_controls_allowed())
           self.assertFalse(self.safety.get_steering_disengage_prev())
+
+  def test_cruise_states(self):
+    for state in range(8):
+      self._rx(self._pcm_status_msg(False))
+      self._rx(self.packer.make_can_msg_safety("DI_state", 0, {"DI_cruiseState": state}))
+      self.assertEqual(state in (2, 3, 4, 6, 7), self.safety.get_controls_allowed())
 
   def test_autopark_summon_while_enabled(self):
     # We should not respect Autopark that activates while controls are allowed
@@ -251,6 +210,7 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
       self.assertNotEqual(autopark_active, self._tx(self._angle_cmd_msg(0, True)))
       self.assertNotEqual(autopark_active, self._tx(self._long_control_msg(0, acc_state=self.acc_states["ACC_CANCEL_GENERIC_SILENT"])))
       self.assertNotEqual(autopark_active or not self.LONGITUDINAL, self._tx(self._long_control_msg(0, acc_state=self.acc_states["ACC_ON"])))
+      self.assertEqual(0 if autopark_active else -1, self.safety.safety_fwd_hook(2, MSG_APS_eacMonitor))
 
       # Regain controls when Autopark disables
       self._rx(self._pcm_status_msg(True, 0))
@@ -285,6 +245,18 @@ class TestTeslaSafetyBase(common.CarSafetyTest, common.AngleSteeringSafetyTest, 
     self.assertEqual(0, self.safety.safety_fwd_hook(2, lkas_msg_cam.addr))
     self.assertFalse(self._tx(no_lkas_msg))
 
+  def test_stock_lkas_not_latched_while_engaged(self):
+    for controls_allowed, controls_allowed_lateral in ((False, False), (True, False), (False, True)):
+      self.setUp()
+      self.safety.set_controls_allowed(controls_allowed)
+      self.safety.set_controls_allowed_lateral(controls_allowed_lateral)
+      lkas_msg_cam = self._angle_cmd_msg(0, state=self.steer_control_types['LANE_KEEP_ASSIST'], bus=2)
+      self.assertEqual(1, self._rx(lkas_msg_cam))
+      engaged = controls_allowed or controls_allowed_lateral
+      self.assertEqual(-1 if engaged else 0, self.safety.safety_fwd_hook(2, lkas_msg_cam.addr))
+
+  # Tesla uses get_max_angle_delta_vm and get_max_angle_vm for real lateral accel and jerk limits
+  # TODO: integrate this into AngleSteeringSafetyTest
   def test_angle_cmd_when_enabled(self):
     # We properly test lateral acceleration and jerk below
     pass
@@ -446,33 +418,17 @@ class TestTeslaFSD14LongitudinalSafety(TestTeslaLongitudinalSafety):
   SAFETY_PARAM = TeslaSafetyFlags.LONG_CONTROL | TeslaSafetyFlags.FSD_14
 
 
-class TestTeslaIgnition(common.SafetyTestBase):
-  DBC = "tesla_model3_party"
-  SAFETY_MODEL = None
+class TestTeslaIgnition(common.CanIgnitionSafetyTest):
+  DBC = TESLA_DBC
+  IGNITION_VALUES = range(4)
+  IGNITION_ON_VALUES = {3}  # VEHICLE_POWER_STATE_DRIVE
+  IGNITION_COUNTER_MOD = 16
 
-  TX_MSGS: list = []
+  def _ignition_msg(self, value, counter=None, bus=0):
+    return self.packer.make_can_msg_safety("VCFRONT_LVPowerState", bus,
+                                           {"VCFRONT_LVPowerStateCounter": counter, "VCFRONT_vehiclePowerState": value})
 
-  def _msg(self, counter, state):
-    return self.packer.make_can_msg_safety("VCFRONT_LVPowerState", 0,
-                                           {"VCFRONT_LVPowerStateCounter": counter,
-                                            "VCFRONT_vehiclePowerState": state})
 
-  # VEHICLE_POWER_STATE_DRIVE=3 (counter-gated)
-  def test_ignition_on(self):
-    for i in range(16):
-      self.safety.init_tests()
-      self.safety.ignition_can_hook(self._msg(i, 3))
-      self.assertFalse(self.safety.get_ignition_can())
-      self.safety.ignition_can_hook(self._msg((i + 1) % 16, 3))
-      self.assertTrue(self.safety.get_ignition_can())
-
-  def test_ignition_off(self):
-    self.safety.ignition_can_hook(self._msg(0, 3))
-    self.safety.ignition_can_hook(self._msg(1, 3))
-    self.assertTrue(self.safety.get_ignition_can())
-    self.safety.ignition_can_hook(self._msg(2, 2))
-    self.safety.ignition_can_hook(self._msg(3, 2))
-    self.assertFalse(self.safety.get_ignition_can())
 class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
 
   LONGITUDINAL = False
@@ -481,9 +437,37 @@ class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
     super().setUp()
     self.safety = libsafety_py.libsafety
     self.packer_adas = CANPackerSafety("tesla_model3_vehicle")
-    self.safety.set_current_safety_param_sp(TeslaSafetyFlagsSP.HAS_VEHICLE_BUS | TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_3_FINGER)
+    self._safety_param_sp = TeslaSafetyFlagsSP.HAS_VEHICLE_BUS | TeslaSafetyFlagsSP.MADS_SCREEN_BUTTON_3_FINGER
+    self.safety.set_current_safety_param_sp(self._safety_param_sp)
     self.safety.set_safety_hooks(CarParams.SafetyModel.tesla, 0)
     self.safety.init_tests()
+
+  @property
+  def _all_packers(self):
+    return [self.packer, self.packer_adas]
+
+  def _packer_for_addr(self, addr):
+    for p in self._all_packers:
+      if addr in p.dbc.addr_to_msg:
+        return p
+    raise KeyError(f"addr {hex(addr)} not in any DBC")
+
+  def _rx_check_msg(self, addr, bus, values=None):
+    p = self._packer_for_addr(addr)
+    name = p.dbc.addr_to_msg[addr].name
+    quality_flags = {sig: valid[0] for sig, valid in self.RX_QUALITY_FLAGS.get(name, {}).items()}
+    return p.make_can_msg_safety(addr, bus, {**quality_flags, **(values or {})})
+
+  def _rx_check_builders(self):
+    import functools
+    cfg = self.safety.safety_a.setup.current_safety_config
+    builders = []
+    for i in range(cfg.rx_checks_len):
+      msgs = [m for m in cfg.rx_checks[i].msg
+              if any(m.addr in p.dbc.addr_to_msg for p in self._all_packers)]
+      self.assertTrue(msgs, f"RX check {i}: none of its msgs are in {self.DBC} or tesla_model3_vehicle")
+      builders += [(i, m, functools.partial(self._rx_check_msg, m.addr, m.bus)) for m in msgs]
+    return builders
 
   def _lkas_button_msg(self, enabled):
     values = {"UI_activeTouchPoints": 3 if enabled else 0}
@@ -491,6 +475,28 @@ class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
 
   def _ignore_frequency_check_msgs(self):
     return [self._lkas_button_msg(False)]
+
+  def test_rx_reads_only_signal_bits(self):
+    from opendbc.safety.tests.common import set_value, state_buffer
+    for _, m, build in self._rx_check_builders():
+      with self.subTest(addr=hex(m.addr), bus=m.bus):
+        msg = build()
+        dat = bytes(msg[0].data)[:m.len]
+        p = self._packer_for_addr(m.addr)
+        sigs = p.dbc.addr_to_msg[m.addr].sigs.values()
+        signal_bits = bytearray(m.len)
+        for sig in sigs:
+          set_value(signal_bits, sig, (1 << sig.size) - 1)
+        noisy_dat = bytearray(byte | (~mask & 0xFF) for byte, mask in zip(dat, signal_bits, strict=True))
+        for sig in sigs:
+          if sig.calc_checksum:
+            set_value(noisy_dat, sig, sig.calc_checksum(m.addr, sig, noisy_dat))
+        states = []
+        for frame, fill in ((dat, 0x00), (bytes(noisy_dat), 0xFF)):
+          self._reset_safety_hooks()
+          self.assertTrue(self._rx(libsafety_py.make_CANPacket(m.addr, m.bus, frame, fill)), f"{fill=:#x}")
+          states.append(state_buffer("safety_a")[:])
+        self.assertEqual(states[0], states[1])
 
   def _set_mads_screen_button_config(self, finger_flag):
     param_sp = TeslaSafetyFlagsSP.HAS_VEHICLE_BUS
@@ -525,5 +531,743 @@ class TestTeslaVehicleBusSafety(TestTeslaSafetyBase):
       with self.subTest(actual=actual):
         self._rx(self._touch_points_msg(actual))
         self.assertEqual(-1, self.safety.get_mads_button_press())  # UNAVAILABLE
+
+
+class TestTeslaLegacyHW1MadsStalk(unittest.TestCase):
+  STALK_IDLE, STALK_FWD, STALK_RWD = 0, 1, 2
+  UNAVAILABLE, NOT_PRESSED, PRESSED = -1, 0, 1
+
+  def _init_safety(self, param_sp, hw=TeslaSafetyFlags.FLAG_HW1):
+    self.safety = libsafety_py.libsafety
+    self.safety.set_current_safety_param_sp(param_sp)
+    self.assertEqual(0, self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(hw)))
+    self.safety.init_tests()
+    self.safety.set_mads_button_press(self.UNAVAILABLE)
+    self.safety.set_mads_params(True, False, False)
+    self.safety.set_heartbeat_engaged_mads(True)
+
+  def setUp(self):
+    self._init_safety(TeslaSafetyFlagsSP.MADS_STALK)
+
+  def _stalk(self, lever, side_button=0, bus=0):
+    return self.safety.safety_rx_hook(common.make_msg(bus, 0x45, 8, bytes([lever | (side_button << 6)]) + bytes(7)))
+
+  def _cruise(self, engaged):
+    cruise_state = 2 if engaged else 1  # ENABLED, STANDBY
+    self.assertTrue(self.safety.safety_rx_hook(common.make_msg(0, 0x368, 8, bytes([0, cruise_state << 4]) + bytes(6))))
+
+  def _wheel(self, hands_on_level):
+    dat = bytearray(8)
+    dat[4] = hands_on_level << 6
+    dat[6] = 1 << 5  # eacStatus
+    self.assertTrue(self.safety.safety_rx_hook(common.make_msg(0, 0x370, 8, bytes(dat))))
+
+  def test_pull_with_cruise_engaged_enables_steering(self):
+    self._cruise(True)
+    self.assertTrue(self._stalk(self.STALK_IDLE))
+    self.safety.set_controls_allowed_lateral(False)
+    self.assertTrue(self._stalk(self.STALK_RWD))
+    self.assertEqual(self.PRESSED, self.safety.get_mads_button_press())
+    self.assertTrue(self._stalk(self.STALK_IDLE))
+    self.assertEqual(self.NOT_PRESSED, self.safety.get_mads_button_press())
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+  def test_pull_with_cruise_off_is_not_a_press(self):
+    self._cruise(False)
+    self._stalk(self.STALK_IDLE)
+    self._stalk(self.STALK_RWD)
+    self.assertEqual(self.NOT_PRESSED, self.safety.get_mads_button_press())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+  def test_pull_that_engages_cruise_is_not_a_press(self):
+    # cruise comes on while the stalk is still pulled: only a second, separate pull counts
+    self._cruise(False)
+    self._stalk(self.STALK_IDLE)
+    self._stalk(self.STALK_RWD)
+    self._cruise(True)
+    self._stalk(self.STALK_RWD)
+    self.assertEqual(self.NOT_PRESSED, self.safety.get_mads_button_press())
+    self._stalk(self.STALK_IDLE)
+    self._stalk(self.STALK_RWD)
+    self.assertEqual(self.PRESSED, self.safety.get_mads_button_press())
+
+  def test_side_button_press_enables_steering(self):
+    for cruise in (False, True):
+      with self.subTest(cruise=cruise):
+        self.setUp()
+        self._cruise(cruise)
+        # the first frame only gives the button's starting value
+        self._stalk(self.STALK_IDLE, side_button=1)
+        self.assertEqual(self.NOT_PRESSED, self.safety.get_mads_button_press())
+        self.safety.set_controls_allowed_lateral(False)
+
+        # every press flips the bit and stays there
+        for side_button in (0, 1, 0):
+          self._stalk(self.STALK_IDLE, side_button=side_button)
+          self.assertEqual(self.PRESSED, self.safety.get_mads_button_press())
+          self._stalk(self.STALK_IDLE, side_button=side_button)
+          self.assertEqual(self.NOT_PRESSED, self.safety.get_mads_button_press())
+        self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+  def test_push_is_not_a_press(self):
+    for cruise in (False, True):
+      with self.subTest(cruise=cruise):
+        self.setUp()
+        self._cruise(cruise)
+        self._stalk(self.STALK_IDLE)
+        self._stalk(self.STALK_FWD)
+        self.assertEqual(self.NOT_PRESSED, self.safety.get_mads_button_press())
+        self._stalk(self.STALK_IDLE)
+        self.assertEqual(self.NOT_PRESSED, self.safety.get_mads_button_press())
+
+  def test_other_stalk_positions_ignored(self):
+    self._cruise(True)
+    for lever in (self.STALK_FWD, 4, 8, 16, 32):
+      with self.subTest(lever=lever):
+        self._stalk(self.STALK_IDLE)
+        self._stalk(lever)
+        self.assertEqual(self.NOT_PRESSED, self.safety.get_mads_button_press())
+
+  def test_wheel_turn_ends_steering_only(self):
+    self._cruise(False)
+    self._cruise(True)
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.safety.set_controls_allowed_lateral(True)
+
+    self._wheel(3)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self.assertTrue(self.safety.get_controls_allowed())
+
+    # holding the wheel doesn't block a new request, and a lighter grip doesn't end it
+    self._wheel(3)
+    self._stalk(self.STALK_IDLE)
+    self._stalk(self.STALK_RWD)
+    self._stalk(self.STALK_IDLE)
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    for level in (0, 1, 2):
+      self._wheel(level)
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+    # only a new firm turn ends it again
+    self._wheel(3)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_wheel_turn_without_flag_ends_everything(self):
+    self._init_safety(0)
+    self._cruise(False)
+    self._cruise(True)
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._wheel(3)
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_wrong_bus_ignored(self):
+    self._cruise(True)
+    self._stalk(self.STALK_IDLE, bus=2)
+    self._stalk(self.STALK_RWD, bus=2)
+    self.assertEqual(self.UNAVAILABLE, self.safety.get_mads_button_press())
+
+  def test_flag_not_set_ignores_stalk(self):
+    self._init_safety(0)
+    self._cruise(True)
+    self._stalk(self.STALK_IDLE)
+    self._stalk(self.STALK_RWD)
+    self._stalk(self.STALK_IDLE, side_button=1)
+    self.assertEqual(self.UNAVAILABLE, self.safety.get_mads_button_press())
+
+  def test_only_hw1_uses_stalk(self):
+    self._init_safety(TeslaSafetyFlagsSP.MADS_STALK, hw=TeslaSafetyFlags.FLAG_HW2)
+    self.safety.safety_rx_hook(common.make_msg(0, 0x368, 8, bytes([0, 2 << 4]) + bytes(6)))
+    self.safety.safety_rx_hook(common.make_msg(0, 0x45, 8, bytes([self.STALK_IDLE]) + bytes(7)))
+    self.safety.safety_rx_hook(common.make_msg(0, 0x45, 8, bytes([self.STALK_RWD]) + bytes(7)))
+    self.assertEqual(self.UNAVAILABLE, self.safety.get_mads_button_press())
+
+
+class TestTeslaLegacyHW1Longitudinal(unittest.TestCase):
+  def _init_safety(self, safety_param):
+    self.safety = libsafety_py.libsafety
+    self.safety.set_current_safety_param_sp(0)
+    self.assertEqual(0, self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(safety_param)))
+    self.safety.init_tests()
+
+  def _das_control(self, acc_state, accel):
+    packer = CANPacker("tesla_can")
+    can = TeslaCANRaven({CANBUS.party: packer, CANBUS.powertrain: packer})
+    addr, dat, _ = can.create_longitudinal_command(acc_state, accel, 0, 10., False, False)
+    return common.make_msg(0, addr, 8, dat)
+
+  def _forwarded(self):
+    return self.safety.safety_fwd_hook(2, MSG_DAS_Control) != -1
+
+  def test_stock_long_forwards_das_control(self):
+    self._init_safety(TeslaSafetyFlags.FLAG_HW1)
+    self.assertTrue(self._forwarded())
+
+  def test_stock_long_only_allows_cancel(self):
+    self._init_safety(TeslaSafetyFlags.FLAG_HW1)
+    self.assertTrue(self.safety.safety_tx_hook(self._das_control(13, 0.)))
+    self.assertFalse(self.safety.safety_tx_hook(self._das_control(4, 0.)))
+    # must hold even with controls allowed, where the generic accel checks would pass these
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self.safety.safety_tx_hook(self._das_control(13, 1.)))
+    self.assertFalse(self.safety.safety_tx_hook(self._das_control(13, -1.)))
+
+  def test_op_long_blocks_das_control_and_allows_accel(self):
+    self._init_safety(TeslaSafetyFlags.FLAG_HW1 | TeslaSafetyFlags.LONG_CONTROL)
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self.safety.safety_tx_hook(self._das_control(4, 1.)))
+    self.assertFalse(self._forwarded())
+
+  def test_op_long_forwards_stock_das_control_until_first_send(self):
+    # the car must never go without DAS_control: the AP1 ECU latches an AEB fault after a short gap
+    self._init_safety(TeslaSafetyFlags.FLAG_HW1 | TeslaSafetyFlags.LONG_CONTROL)
+    self.assertTrue(self._forwarded())
+
+    # a rejected frame doesn't count (stock AEB event, or accel while not allowed)
+    self.assertFalse(self.safety.safety_tx_hook(self._das_control(4, 1.)))
+    self.assertTrue(self._forwarded())
+
+    self.assertTrue(self.safety.safety_tx_hook(self._das_control(13, 0.)))
+    self.assertFalse(self._forwarded())
+
+    # a fresh init (new drive, mode switch) starts forwarding again
+    self._init_safety(TeslaSafetyFlags.FLAG_HW1 | TeslaSafetyFlags.LONG_CONTROL)
+    self.assertTrue(self._forwarded())
+
+  def test_other_legacy_cars_are_unaffected(self):
+    self._init_safety(TeslaSafetyFlags.FLAG_HW2)
+    self.assertTrue(self._forwarded())  # HW2 doesn't intercept DAS_control without an external panda
+
+    # the external panda config has no long flag, and must keep intercepting DAS_control
+    self._init_safety(TeslaSafetyFlags.FLAG_HW2 | TeslaSafetyFlags.FLAG_EXTERNAL_PANDA)
+    self.assertEqual(-1, self.safety.safety_fwd_hook(2, 0x2bf))
+
+
+class TestTeslaLegacyHW1Autopark(unittest.TestCase):
+  # HW1 has no DI_autoparkState: the AP1 ECU's own commands show it is parking the car
+  NONE, ANGLE_CONTROL, LANE_KEEP = 0, 1, 2
+  ACC_ON, APC_BACKWARD, APC_FORWARD, APC_COMPLETE, APC_ABORT, CANCEL_SILENT = 4, 5, 6, 7, 8, 13
+
+  def _init_safety(self, hw=TeslaSafetyFlags.FLAG_HW1, long=True):
+    self.safety = libsafety_py.libsafety
+    self.safety.set_current_safety_param_sp(0)
+    flags = hw | (TeslaSafetyFlags.LONG_CONTROL if long else 0)
+    self.assertEqual(0, self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(flags)))
+    self.safety.init_tests()
+
+  def setUp(self):
+    self._init_safety()
+    # openpilot has taken over DAS_control, as it does right after starting with Alpha long
+    self.assertTrue(self.safety.safety_tx_hook(self._op_das_control(self.CANCEL_SILENT)))
+
+  def _stock_steer(self, control_type):
+    self.safety.safety_rx_hook(common.make_msg(2, MSG_DAS_steeringControl, 4, bytes([0x40, 0, control_type << 6, 0])))
+
+  def _stock_das_control(self, acc_state):
+    self.safety.safety_rx_hook(common.make_msg(2, MSG_DAS_Control, 8, bytes([0, acc_state << 4]) + bytes(6)))
+
+  def _cruise(self, state):
+    self.safety.safety_rx_hook(common.make_msg(0, 0x368, 8, bytes([0, state << 4]) + bytes(6)))  # DI_state
+
+  def _op_steer(self):
+    return self.safety.safety_tx_hook(common.make_msg(0, MSG_DAS_steeringControl, 4, bytes([0x40, 0, 0, 0])))
+
+  def _op_das_control(self, acc_state):
+    packer = CANPacker("tesla_can")
+    can = TeslaCANRaven({CANBUS.party: packer, CANBUS.powertrain: packer})
+    addr, dat, _ = can.create_longitudinal_command(acc_state, 0., 0, 10., False, False)
+    return common.make_msg(0, addr, 8, dat)
+
+  def _stock_forwarded(self, addr):
+    return self.safety.safety_fwd_hook(2, addr) != -1
+
+  def _assert_autopark(self, active):
+    self.assertEqual(active, self._stock_forwarded(MSG_DAS_steeringControl))
+    self.assertEqual(active, self._stock_forwarded(MSG_DAS_Control))
+    self.assertEqual(not active, self._op_steer())
+    self.assertEqual(not active, self.safety.safety_tx_hook(self._op_das_control(self.CANCEL_SILENT)))
+
+  def test_autopark_passes_through(self):
+    self._stock_steer(self.NONE)
+    self._stock_das_control(self.CANCEL_SILENT)
+    self._assert_autopark(False)
+
+    # the ECU starts steering: its steering and speed commands reach the car, openpilot's don't
+    self._stock_steer(self.ANGLE_CONTROL)
+    self._assert_autopark(True)
+    self._stock_das_control(self.APC_BACKWARD)
+    self._assert_autopark(True)
+
+    # done: openpilot's frames take over again straight away, so DAS_control never has a gap
+    self._stock_steer(self.NONE)
+    self._stock_das_control(self.CANCEL_SILENT)
+    self._assert_autopark(False)
+
+  def test_holds_until_cruise_is_off(self):
+    # drive 000013c7 seg 4: 0.4 s without DAS_control between APC_COMPLETE and Park faulted the cruise control
+    for after in (1, 5):  # STANDBY, FAULT
+      self._init_safety()
+      self.assertTrue(self.safety.safety_tx_hook(self._op_das_control(self.CANCEL_SILENT)))
+      self._stock_steer(self.ANGLE_CONTROL)
+      self._stock_das_control(self.APC_FORWARD)
+      self._cruise(3)  # STANDSTILL
+      self._stock_steer(self.NONE)
+      self._stock_das_control(self.APC_COMPLETE)
+      self._assert_autopark(True)
+      self._cruise(after)
+      self._stock_das_control(self.APC_COMPLETE)
+      self._assert_autopark(False)
+
+  def test_apc_state_alone_starts_it(self):
+    self._stock_steer(self.NONE)
+    self._stock_das_control(self.APC_FORWARD)
+    self._assert_autopark(True)
+    self._stock_das_control(self.APC_ABORT)
+    self._assert_autopark(False)
+
+  def test_real_failed_attempt(self):
+    # drive 000013af 15:49:17: ANGLE_CONTROL with CANCEL_SILENT, then APC_ABORT once it gave up
+    self._stock_das_control(self.CANCEL_SILENT)
+    self._stock_steer(self.ANGLE_CONTROL)
+    self._assert_autopark(True)
+    self._stock_steer(self.NONE)
+    self._stock_das_control(self.APC_ABORT)
+    self._assert_autopark(False)
+
+  def test_not_started_while_engaged(self):
+    self.safety.set_controls_allowed(True)
+    self._stock_steer(self.ANGLE_CONTROL)
+    self.assertFalse(self._stock_forwarded(MSG_DAS_steeringControl))
+    # only a fresh start counts, not one that was already going when openpilot disengaged
+    self.safety.set_controls_allowed(False)
+    self._stock_steer(self.ANGLE_CONTROL)
+    self.assertFalse(self._stock_forwarded(MSG_DAS_steeringControl))
+    self._stock_steer(self.NONE)
+    self._stock_steer(self.ANGLE_CONTROL)
+    self.assertTrue(self._stock_forwarded(MSG_DAS_steeringControl))
+
+  def test_normal_driving_unchanged(self):
+    # while driving the ECU sends NONE and ACC_ON: openpilot keeps both messages
+    for _ in range(10):
+      self._stock_steer(self.NONE)
+      self._stock_das_control(self.ACC_ON)
+    self._assert_autopark(False)
+
+  def test_stock_longitudinal(self):
+    # with the stock ACC, DAS_control is forwarded anyway; steering still switches over
+    self._init_safety(long=False)
+    self._stock_steer(self.ANGLE_CONTROL)
+    self.assertTrue(self._stock_forwarded(MSG_DAS_steeringControl))
+    self.assertTrue(self._stock_forwarded(MSG_DAS_Control))
+    self.assertFalse(self._op_steer())
+
+  def test_other_legacy_cars_are_unaffected(self):
+    for hw in (TeslaSafetyFlags.FLAG_HW2, TeslaSafetyFlags.FLAG_HW3):
+      self._init_safety(hw=hw)
+      self._stock_steer(self.ANGLE_CONTROL)
+      self.assertFalse(self._stock_forwarded(MSG_DAS_steeringControl))
+
+
+class TestTeslaLegacyHW1AutopilotOff(unittest.TestCase):
+  # openpilot passes DAS_status2 and DAS_warningMatrix3 on to the car without "Autopilot is disabled" after a double stalk pull
+  # drive 000013ce seg 47: the frames before and after the second pull
+  STATUS2, MATRIX3 = 0x389, 0x349
+  IDLE = {STATUS2: "ff2100043180e041", MATRIX3: "0000000000000000"}
+  FAILED = {STATUS2: "ff6100043180f091", MATRIX3: "0020000000000000"}
+  MASK = {STATUS2: 0xC0, MATRIX3: 0x20}
+  FRAMES = {STATUS2: 2, MATRIX3: 1}  # real frames lost at most when the copies stop
+
+  def _init_safety(self, hw=TeslaSafetyFlags.FLAG_HW1, long=True):
+    self.safety = libsafety_py.libsafety
+    self.safety.set_current_safety_param_sp(0)
+    flags = hw | (TeslaSafetyFlags.LONG_CONTROL if long else 0)
+    self.assertEqual(0, self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(flags)))
+    self.safety.init_tests()
+
+  def setUp(self):
+    self._init_safety()
+    self.safety.set_controls_allowed(True)
+
+  def _real(self, addr, dat):
+    dat = bytes.fromhex(dat)
+    forwarded = self.safety.safety_fwd_hook(2, addr) != -1
+    self.assertTrue(self.safety.safety_rx_hook(common.make_msg(2, addr, 8, dat)))
+    return dat, forwarded
+
+  def _tx(self, addr, dat, bus=0):
+    dat = bytearray(dat)
+    if addr == self.STATUS2:
+      dat[7] = (sum(dat[:7]) + 0x8C) & 0xFF
+    return self.safety.safety_tx_hook(common.make_msg(bus, addr, 8, bytes(dat)))
+
+  def _cleared(self, addr, dat):
+    dat = bytearray(dat)
+    dat[1] &= ~self.MASK[addr] & 0xFF
+    return dat
+
+  def test_cleared_while_engaged(self):
+    for long in (True, False):
+      self._init_safety(long=long)
+      for addr in self.MASK:
+        self.safety.set_controls_allowed(True)
+        dat, forwarded = self._real(addr, self.IDLE[addr])
+        self.assertTrue(forwarded)
+        self.assertTrue(self._tx(addr, dat))
+        for _ in range(10):
+          dat, forwarded = self._real(addr, self.FAILED[addr])
+          self.assertFalse(forwarded)
+          self.assertTrue(self._tx(addr, self._cleared(addr, dat)))
+
+  def test_lateral_only(self):
+    self.safety.set_controls_allowed(False)
+    self.safety.set_controls_allowed_lateral(True)
+    for addr in self.MASK:
+      dat, _ = self._real(addr, self.FAILED[addr])
+      self.assertTrue(self._tx(addr, self._cleared(addr, dat)))
+
+  def test_not_cleared_when_not_engaged(self):
+    self.safety.set_controls_allowed(False)
+    for addr in self.MASK:
+      dat, _ = self._real(addr, self.FAILED[addr])
+      self.assertFalse(self._tx(addr, self._cleared(addr, dat)))
+      self.assertTrue(self._tx(addr, dat))
+
+  def test_stays_cleared_after_disengaging(self):
+    for addr in self.MASK:
+      self.safety.set_controls_allowed(True)
+      dat, _ = self._real(addr, self.FAILED[addr])
+      self.assertTrue(self._tx(addr, self._cleared(addr, dat)))
+      self.safety.set_controls_allowed(False)
+      for _ in range(3):
+        dat, _ = self._real(addr, self.FAILED[addr])
+        self.assertTrue(self._tx(addr, self._cleared(addr, dat)))
+      # the next one, without openpilot, is shown
+      self._real(addr, self.IDLE[addr])
+      for _ in range(2):
+        dat, _ = self._real(addr, self.FAILED[addr])
+      self.assertFalse(self._tx(addr, self._cleared(addr, dat)))
+
+  def test_not_cleared_during_autopark(self):
+    self.safety.set_controls_allowed(False)
+    self.safety.safety_rx_hook(common.make_msg(2, MSG_DAS_steeringControl, 4, bytes([0x40, 0, 1 << 6, 0])))
+    self.safety.set_controls_allowed(True)
+    for addr in self.MASK:
+      dat, _ = self._real(addr, self.FAILED[addr])
+      self.assertFalse(self._tx(addr, self._cleared(addr, dat)))
+      self.assertTrue(self._tx(addr, dat))
+
+  def test_everything_else_must_match(self):
+    for addr, mask in self.MASK.items():
+      for real in (self.IDLE[addr], self.FAILED[addr]):
+        dat, _ = self._real(addr, real)
+        self._real(addr, real)
+        for bit in range(56 if addr == self.STATUS2 else 64):
+          changed = bytearray(dat)
+          changed[bit // 8] ^= 1 << (bit % 8)
+          only_clears = bit // 8 == 1 and mask >> (bit % 8) & 1 and not changed[1] & mask
+          self.assertEqual(bool(only_clears), self._tx(addr, changed), (hex(addr), real, bit))
+
+  def test_checksum_and_bus(self):
+    dat, _ = self._real(self.STATUS2, self.IDLE[self.STATUS2])
+    self.assertFalse(self.safety.safety_tx_hook(common.make_msg(0, self.STATUS2, 8, dat[:7] + bytes([dat[7] ^ 1]))))
+    for addr in self.MASK:
+      dat, _ = self._real(addr, self.IDLE[addr])
+      self.assertFalse(self._tx(addr, dat, bus=2))
+
+  def test_nothing_before_a_real_frame(self):
+    for addr in self.MASK:
+      self.assertFalse(self._tx(addr, bytes(8)))
+
+  def test_forwarded_again_when_copies_stop(self):
+    for addr, frames in self.FRAMES.items():
+      dat, _ = self._real(addr, self.IDLE[addr])
+      self.assertTrue(self._tx(addr, dat))
+      self.assertEqual([False] * frames + [True] * 3, [self._real(addr, self.IDLE[addr])[1] for _ in range(frames + 3)])
+
+  def test_only_on_hw1(self):
+    for hw in (TeslaSafetyFlags.FLAG_HW2, TeslaSafetyFlags.FLAG_HW3):
+      self._init_safety(hw)
+      self.safety.set_controls_allowed(True)
+      for addr in self.MASK:
+        dat, forwarded = self._real(addr, self.IDLE[addr])
+        self.assertTrue(forwarded)
+        self.assertFalse(self._tx(addr, dat))
+
+
+class TestTeslaLegacyHW1ApStatus(unittest.TestCase):
+  # openpilot passes AutopilotStatus on to the car with the side collision alarm cleared while it steers
+  MSG = 0x399
+  LEFT, RIGHT, LEFT_SEVERE, RIGHT_SEVERE = 1, 2, 3, 4
+
+  def _init_safety(self, hw=TeslaSafetyFlags.FLAG_HW1, long=True):
+    self.safety = libsafety_py.libsafety
+    self.safety.set_current_safety_param_sp(0)
+    flags = hw | (TeslaSafetyFlags.LONG_CONTROL if long else 0)
+    self.assertEqual(0, self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(flags)))
+    self.safety.init_tests()
+
+  def setUp(self):
+    self._init_safety()
+    self.safety.set_controls_allowed(True)
+    self.packer = CANPacker("tesla_can")
+    self.counter = 0
+
+  def _frame(self, lane, side, counter):
+    values = {"DAS_laneDepartureWarning": lane, "DAS_sideCollisionWarning": side, "DAS_statusCounter": counter,
+              "DAS_fusedSpeedLimit": 80, "DAS_blindSpotRearRight": 1, "DAS_forwardCollisionWarning": 1,
+              "DAS_sideCollisionInhibit": 1, "DAS_csaState": 2, "autopilotStatus": 3, "DAS_autopilotHandsOnState": 2}
+    dat = bytearray(self.packer.make_can_msg("AutopilotStatus", 2, values)[1])
+    dat[7] = (sum(dat[:7]) + 0x99 + 0x03) & 0xFF
+    return bytes(dat)
+
+  def _real(self, lane=0, side=0):
+    self.counter = (self.counter + 1) % 16
+    dat = self._frame(lane, side, self.counter)
+    forwarded = self.safety.safety_fwd_hook(2, self.MSG) != -1
+    self.assertTrue(self.safety.safety_rx_hook(common.make_msg(2, self.MSG, 8, dat)))
+    return dat, forwarded
+
+  def _copy(self, dat, lane=None, side=None, bus=0):
+    dat = bytearray(dat)
+    if lane is not None:
+      dat[4] = (dat[4] & 0x1F) | (lane << 5)
+    if side is not None:
+      dat[4] = (dat[4] & 0xFC) | side
+    dat[7] = (sum(dat[:7]) + 0x9C) & 0xFF
+    return self.safety.safety_tx_hook(common.make_msg(bus, self.MSG, 8, bytes(dat)))
+
+  def test_alarm_cleared_while_steering(self):
+    dat, forwarded = self._real(self.RIGHT_SEVERE, self.RIGHT)
+    self.assertTrue(forwarded)
+    self.assertTrue(self._copy(dat, 0, 0))
+    # openpilot's copy now replaces the real frame
+    for _ in range(10):
+      dat, forwarded = self._real(self.LEFT_SEVERE, 3)
+      self.assertFalse(forwarded)
+      self.assertTrue(self._copy(dat, 0, 0))
+
+  def test_lateral_only(self):
+    self.safety.set_controls_allowed(False)
+    self.safety.set_controls_allowed_lateral(True)
+    dat, _ = self._real(self.RIGHT_SEVERE, self.RIGHT)
+    self.assertTrue(self._copy(dat, 0, 0))
+
+  def test_not_cleared_when_not_steering(self):
+    self.safety.set_controls_allowed(False)
+    self.safety.set_controls_allowed_lateral(False)
+    dat, _ = self._real(self.RIGHT_SEVERE, self.RIGHT)
+    self.assertFalse(self._copy(dat, 0, 0))
+    self.assertFalse(self._copy(dat, side=0))
+    self.assertFalse(self._copy(dat, lane=0))
+    self.assertTrue(self._copy(dat))
+
+  def test_exact_copies(self):
+    for lane in range(6):
+      for side in range(4):
+        dat, _ = self._real(lane, side)
+        self.assertTrue(self._copy(dat))
+
+  def test_only_severe_lane_warnings(self):
+    for lane in (self.LEFT, self.RIGHT, 5):
+      dat, _ = self._real(lane, 0)
+      self.assertFalse(self._copy(dat, lane=0))
+    dat, _ = self._real(self.RIGHT_SEVERE, 0)
+    for fake in (self.LEFT, self.RIGHT, self.LEFT_SEVERE, 5):
+      self.assertFalse(self._copy(dat, lane=fake))
+    self.assertTrue(self._copy(dat, lane=0))
+
+  def test_side_warning_only_cleared(self):
+    dat, _ = self._real(0, 3)
+    for fake in (self.LEFT, self.RIGHT):
+      self.assertFalse(self._copy(dat, side=fake))
+    dat, _ = self._real(0, 0)
+    self.assertFalse(self._copy(dat, side=self.RIGHT))
+
+  def test_everything_else_must_match(self):
+    dat, _ = self._real(self.RIGHT_SEVERE, self.RIGHT)
+    for byte in range(7):
+      for bit in range(8):
+        if byte == 4 and (bit < 2 or bit >= 5):
+          continue  # the two warnings
+        changed = bytearray(dat)
+        changed[byte] ^= 1 << bit
+        self.assertFalse(self._copy(changed, 0, 0), (byte, bit))
+    bad_checksum = bytearray(dat)
+    bad_checksum[7] ^= 1
+    self.assertFalse(self.safety.safety_tx_hook(common.make_msg(0, self.MSG, 8, bytes(bad_checksum))))
+    self.assertTrue(self._copy(dat, 0, 0))
+
+  def test_latest_two_real_frames(self):
+    self.assertFalse(self._copy(self._frame(0, 0, 1)))  # nothing real seen yet
+    old, _ = self._real(self.RIGHT_SEVERE, self.RIGHT)
+    prev, _ = self._real(self.RIGHT_SEVERE, self.RIGHT)
+    latest, _ = self._real(self.RIGHT_SEVERE, self.RIGHT)
+    self.assertTrue(self._copy(latest, 0, 0))
+    self.assertTrue(self._copy(prev, 0, 0))
+    self.assertFalse(self._copy(old, 0, 0))
+
+  def test_real_frame_forwarded_again_when_copies_stop(self):
+    dat, _ = self._real()
+    self.assertTrue(self._copy(dat))
+    self.assertFalse(self._real()[1])
+    for _ in range(5):
+      self.assertTrue(self._real()[1])
+    # a rejected copy doesn't block anything
+    dat, _ = self._real()
+    self.assertFalse(self._copy(dat, lane=self.LEFT))
+    self.assertTrue(self._real()[1])
+
+  def test_kept_while_the_ecu_steers(self):
+    # Autopark: the ECU steers itself, its warnings stay
+    self.safety.set_controls_allowed(False)
+    self.safety.safety_rx_hook(common.make_msg(2, MSG_DAS_steeringControl, 4, bytes([0x40, 0, 1 << 6, 0])))
+    self.safety.set_controls_allowed(True)
+    dat, _ = self._real(self.RIGHT_SEVERE, self.RIGHT)
+    self.assertFalse(self._copy(dat, 0, 0))
+    self.assertTrue(self._copy(dat))
+    self.safety.safety_rx_hook(common.make_msg(2, MSG_DAS_steeringControl, 4, bytes([0x40, 0, 0, 0])))
+    dat, _ = self._real(self.RIGHT_SEVERE, self.RIGHT)
+    self.assertTrue(self._copy(dat, 0, 0))
+
+  def test_only_to_the_car(self):
+    dat, _ = self._real(self.RIGHT_SEVERE, self.RIGHT)
+    for bus in (1, 2):
+      self.assertFalse(self._copy(dat, bus=bus))
+
+  def test_stock_longitudinal(self):
+    self._init_safety(long=False)
+    self.safety.set_controls_allowed(True)
+    dat, _ = self._real(self.RIGHT_SEVERE, self.RIGHT)
+    self.assertTrue(self._copy(dat, 0, 0))
+    self.assertFalse(self._real()[1])
+
+  def test_other_legacy_cars_are_unaffected(self):
+    for hw in (TeslaSafetyFlags.FLAG_HW2, TeslaSafetyFlags.FLAG_HW3):
+      self._init_safety(hw=hw)
+      self.safety.set_controls_allowed(True)
+      dat = self._frame(self.RIGHT_SEVERE, self.RIGHT, 1)
+      self.safety.safety_rx_hook(common.make_msg(2, self.MSG, 8, dat))
+      self.assertFalse(self._copy(dat))
+      self.assertNotEqual(-1, self.safety.safety_fwd_hook(2, self.MSG))
+
+
+class TestTeslaLegacyHW1SetSpeedFollow(unittest.TestCase):
+  REAL = [bytes.fromhex(h) for h in ("40850400000002b8", "4085040000001275", "408504000000223f", "40850400000032f2")]
+  UP_5, DN_5, UP_1, DN_1 = 4, 8, 16, 32
+
+  def _init_safety(self, param_sp=TeslaSafetyFlagsSP.MADS_STALK | TeslaSafetyFlagsSP.SET_SPEED_FOLLOW, hw=TeslaSafetyFlags.FLAG_HW1, long=True):
+    self.safety = libsafety_py.libsafety
+    self.safety.set_current_safety_param_sp(param_sp)
+    flags = hw | (TeslaSafetyFlags.LONG_CONTROL if long else 0)
+    self.assertEqual(0, self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(flags)))
+    self.safety.init_tests()
+
+  def setUp(self):
+    self._init_safety()
+    self._cruise(True)
+    self.safety.set_controls_allowed(True)
+
+  def _cruise(self, engaged):
+    cruise_state = 2 if engaged else 1  # ENABLED, STANDBY
+    self.safety.safety_rx_hook(common.make_msg(0, 0x368, 8, bytes([0, cruise_state << 4]) + bytes(6)))
+
+  def _real(self, dat):
+    self.safety.safety_rx_hook(common.make_msg(0, 0x45, 8, dat))
+
+  @staticmethod
+  def _press(real, lever, counter_step=1, edit=None):
+    from opendbc.sunnypilot.car.tesla.set_speed_follow import stw_crc
+    dat = bytearray(real)
+    dat[0] = (dat[0] & 0xC0) | lever
+    dat[6] = (((dat[6] >> 4) + counter_step) % 16) << 4 | (dat[6] & 0x0F)
+    if edit:
+      edit(dat)
+    dat[7] = stw_crc(dat)
+    return common.make_msg(0, 0x45, 8, bytes(dat))
+
+  def _tx(self, msg):
+    return self.safety.safety_tx_hook(msg)
+
+  def test_press_after_each_real_frame(self):
+    for real in self.REAL:
+      for lever in (self.UP_5, self.DN_5, self.UP_1, self.DN_1):
+        with self.subTest(real=real.hex(), lever=lever):
+          self._real(real)
+          self.assertTrue(self._tx(self._press(real, lever)))
+          self.assertFalse(self._tx(self._press(real, lever)))  # one per real frame
+
+  def test_stock_longitudinal(self):
+    # the follower only needs the car's cruise engaged, not openpilot longitudinal (Alpha)
+    self._init_safety(long=False)
+    self._cruise(False)
+    self._cruise(True)  # engaging the car's cruise allows controls
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._real(self.REAL[0])
+    self.assertTrue(self._tx(self._press(self.REAL[0], self.UP_5)))
+    self._cruise(False)
+    self._real(self.REAL[1])
+    self.assertFalse(self._tx(self._press(self.REAL[1], self.UP_5)))
+
+  def test_no_real_frame_yet(self):
+    self.assertFalse(self._tx(self._press(self.REAL[0], self.UP_5)))
+
+  def test_only_set_speed_levers(self):
+    for lever in (0, 1, 2, 3, 5, 12, 48, 63):  # idle, FWD (cancel), RWD (engage), combinations
+      with self.subTest(lever=lever):
+        self._real(self.REAL[0])
+        self.assertFalse(self._tx(self._press(self.REAL[0], lever)))
+
+  def test_everything_else_must_match_the_real_frame(self):
+    def flip(byte, mask):
+      def edit(dat):
+        dat[byte] ^= mask
+      return edit
+    # VSL enable, the inverse bit, follow distance, turn signal, high beam, wipers, horn, switches, wiper position
+    for byte, mask in ((0, 0x40), (0, 0x80), (1, 0x01), (2, 0x01), (2, 0x04), (2, 0x10), (3, 0x40), (4, 0x01), (5, 0x80), (6, 0x01)):
+      with self.subTest(byte=byte, mask=mask):
+        self._real(self.REAL[0])
+        self.assertFalse(self._tx(self._press(self.REAL[0], self.UP_5, edit=flip(byte, mask))))
+
+  def test_counter_and_crc(self):
+    for step in (0, 2, 15):
+      with self.subTest(step=step):
+        self._real(self.REAL[0])
+        self.assertFalse(self._tx(self._press(self.REAL[0], self.UP_5, counter_step=step)))
+    self._real(self.REAL[0])
+    bad = bytearray(self._press(self.REAL[0], self.UP_5).data[0:8])
+    bad[7] ^= 0xFF
+    self.assertFalse(self._tx(common.make_msg(0, 0x45, 8, bytes(bad))))
+
+  def test_not_while_driver_uses_the_stalk(self):
+    from opendbc.sunnypilot.car.tesla.set_speed_follow import stw_crc
+    held = bytearray(self.REAL[0])
+    held[0] = (held[0] & 0xC0) | self.UP_1
+    held[7] = stw_crc(held)
+    self._real(bytes(held))
+    self.assertFalse(self._tx(self._press(bytes(held), self.UP_5)))
+
+  def test_needs_cruise_and_controls(self):
+    self._cruise(False)
+    self._real(self.REAL[0])
+    self.assertFalse(self._tx(self._press(self.REAL[0], self.UP_5)))
+    self._cruise(True)
+    self.safety.set_controls_allowed(False)
+    self._real(self.REAL[1])
+    self.assertFalse(self._tx(self._press(self.REAL[1], self.UP_5)))
+
+  def test_off_without_the_flag_or_on_other_cars(self):
+    for param_sp, hw in ((TeslaSafetyFlagsSP.MADS_STALK, TeslaSafetyFlags.FLAG_HW1),
+                         (TeslaSafetyFlagsSP.SET_SPEED_FOLLOW, TeslaSafetyFlags.FLAG_HW2)):
+      with self.subTest(param_sp=param_sp, hw=hw):
+        self._init_safety(param_sp, hw)
+        self._cruise(True)
+        self.safety.set_controls_allowed(True)
+        self._real(self.REAL[0])
+        self.assertFalse(self._tx(self._press(self.REAL[0], self.UP_5)))
+
+  def test_stalk_still_reaches_the_autopilot_ecu(self):
+    self.assertNotEqual(-1, self.safety.safety_fwd_hook(0, 0x45))
+
+
 if __name__ == "__main__":
   unittest.main()

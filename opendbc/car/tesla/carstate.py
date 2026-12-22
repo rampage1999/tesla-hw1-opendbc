@@ -1,14 +1,8 @@
 import copy
-import time
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.tesla.blindspot import LegacyBlindspot, frames_from_vl_all
-from opendbc.car.tesla.speed_limit import posted_limit
-from opendbc.car.tesla.stalk import stalk_button_events
-from opendbc.car.tesla.steer_fault import steer_fault_temporary
-from opendbc.car.tesla.teslacan import get_steer_ctrl_type
 from opendbc.car.tesla.values import DBC, CANBUS, GEAR_MAP, STEER_THRESHOLD, TeslaFlags, TeslaLegacyParams, CAR, LEGACY_CARS
 
 from opendbc.sunnypilot.car.tesla.carstate_ext import CarStateExt
@@ -18,10 +12,6 @@ ButtonType = structs.CarState.ButtonEvent.Type
 
 class CarState(CarStateBase, CarStateExt):
   def __init__(self, CP, CP_SP):
-    self._blindspot = LegacyBlindspot()
-    self._blindspot_t = None
-    self._prev_stalk_lvr = 0
-    self._stalk_button_events = []
     CarStateBase.__init__(self, CP, CP_SP)
     CarStateExt.__init__(self, CP, CP_SP)
     self.can_define = CANDefine(DBC[CP.carFingerprint][Bus.party])
@@ -61,6 +51,14 @@ class CarState(CarStateBase, CarStateExt):
       self.autopark = False
     self.autopark_prev = autopark_now
     self.cruise_enabled_prev = cruise_enabled
+
+  def update_hw1_autopark(self, steer_type: int, acc_state: int, cruise_enabled: bool):
+    # HW1 has no DI_autoparkState: the AP1 ECU parking the car shows as angle steering or an Autopark speed state.
+    # Same latch as tesla_legacy.h. The car reports cruise on meanwhile, which is not the driver engaging, and keeps it
+    # on after APC_COMPLETE while the ECU holds the car until it is in Park: it isn't over before cruise is off.
+    autopark_now = steer_type == 1 or acc_state in (5, 6, 9, 11)  # ANGLE_CONTROL; APC_BACKWARD, APC_FORWARD, APC_PAUSE, APC_SELFPARK_START
+    still_holding = self.autopark and cruise_enabled
+    self.update_autopark_state("ACTIVE" if autopark_now or still_holding else "", cruise_enabled)
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     if self.CP.carFingerprint in LEGACY_CARS:
@@ -152,7 +150,7 @@ class CarState(CarStateBase, CarStateExt):
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_party.vl["DAS_control"])
 
-    CarStateExt.update(self, ret, ret_sp, can_parsers)
+    CarStateExt.update_ext(self, ret, ret_sp, can_parsers)
 
     return ret, ret_sp
 
@@ -189,12 +187,11 @@ class CarState(CarStateBase, CarStateExt):
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > STEER_THRESHOLD, 5)
 
     eac_status = self.can_defines["EPAS_sysStatus"]["EPAS_eacStatus"].get(int(epas_status["EPAS_eacStatus"]), None)
-    eac_error_code = self.can_defines["EPAS_sysStatus"]["EPAS_eacErrorCode"].get(int(epas_status["EPAS_eacErrorCode"]), None)
     ret.steerFaultPermanent = eac_status == "EAC_FAULT"
-    # Latched HANDS_ON / HIGH_ANGLE_REQ must not warn, or 0x488 never returns to ANGLE
-    ret.steerFaultTemporary = steer_fault_temporary(eac_status, eac_error_code)
+    ret.steerFaultTemporary = eac_status == "EAC_INHIBITED"
 
     # FSD disengages using union of handsOnLevel (slow overrides) and high angle rate faults (fast overrides, high speed)
+    eac_error_code = self.can_defines["EPAS_sysStatus"]["EPAS_eacErrorCode"].get(int(epas_status["EPAS_eacErrorCode"]), None)
     ret.steeringDisengage = self.hands_on_level >= 3 or (eac_status == "EAC_INHIBITED" and
                                                          eac_error_code == "EAC_ERROR_HIGH_ANGLE_RATE_SAFETY")
 
@@ -204,8 +201,12 @@ class CarState(CarStateBase, CarStateExt):
 
     cruise_enabled = cruise_state in ("ENABLED", "STANDSTILL", "OVERRIDE", "PRE_FAULT", "PRE_CANCEL")
 
+    if self.CP.carFingerprint in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
+      self.update_hw1_autopark(int(cp_ap_party.vl["DAS_steeringControl"]["DAS_steeringControlType"]),
+                               int(cp_ap_pt.vl["DAS_control"]["DAS_accState"]), cruise_enabled)
+
     # Match panda safety cruise engaged logic
-    ret.cruiseState.enabled = cruise_enabled
+    ret.cruiseState.enabled = cruise_enabled and not self.autopark
     if speed_units == "KPH":
       ret.cruiseState.speed = max(cp_chassis.vl["DI_state"]["DI_digitalSpeed"] * CV.KPH_TO_MS, 1e-3)
     elif speed_units == "MPH":
@@ -230,26 +231,11 @@ class CarState(CarStateBase, CarStateExt):
       ret.leftBlinker = cp_chassis.vl["GTW_carState"]["BC_indicatorLStatus"] == 1
       ret.rightBlinker = cp_chassis.vl["GTW_carState"]["BC_indicatorRStatus"] == 1
 
-    # Cruise stalk (tip / full tip / pull / push)
-    try:
-      stalk_lvr = int(cp_chassis.vl["STW_ACTN_RQ"]["SpdCtrlLvr_Stat"])
-      self._stalk_button_events = stalk_button_events(stalk_lvr, self._prev_stalk_lvr)
-      self._prev_stalk_lvr = stalk_lvr
-    except KeyError:
-      pass
-
     # Seatbelt
     if self.CP.flags & TeslaLegacyParams.NO_SDM1:
       ret.seatbeltUnlatched = cp_chassis.vl["RCM_status"]["RCM_buckleDriverStatus"] != 1
     else:
       ret.seatbeltUnlatched = cp_chassis.vl["SDM1"]["SDM_bcklDrivStatus"] != 1
-
-    # Blindspot (stock DAS 0x399, latched for BSM_HOLD_S so a 2.4 Hz frame does not flicker)
-    now = time.monotonic()
-    dt = 0.0 if self._blindspot_t is None else max(0.0, now - self._blindspot_t)
-    self._blindspot_t = now
-    bsm_frames = frames_from_vl_all(cp_ap_party.vl_all) if "AutopilotStatus" in cp_ap_party.vl_all else []
-    ret.leftBlindspot, ret.rightBlindspot = self._blindspot.update(bsm_frames, dt)
 
     # AEB
     ret.stockAeb = cp_ap_pt.vl["DAS_control"]["DAS_aebEvent"] == 1
@@ -260,18 +246,7 @@ class CarState(CarStateBase, CarStateExt):
     # Messages needed by carcontroller
     self.das_control = copy.copy(cp_ap_pt.vl["DAS_control"])
 
-    # Posted speed limit: Mobileye fused first, then the car's map/predictive limit
-    try:
-      sl_units = self.can_defines["DI_state"]["DI_speedUnits"].get(int(cp_chassis.vl["DI_state"]["DI_speedUnits"]), None)
-      limit = posted_limit(cp_ap_party.vl["AutopilotStatus"]["DAS_fusedSpeedLimit"], sl_units,
-                           cp_chassis.vl["GTW_carState"]["UI_mppSpeedLimit"],
-                           cp_chassis.vl["GTW_carState"]["UI_mapSpeedLimitUnits"])
-      if limit > 0.0:
-        ret_sp.speedLimit = limit
-    except KeyError:
-      pass
-
-    CarStateExt.update(self, ret, ret_sp, can_parsers)
+    CarStateExt.update_ext(self, ret, ret_sp, can_parsers)
 
     return ret, ret_sp
 

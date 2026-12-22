@@ -3,30 +3,24 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
-
-Tesla HW1 additions ported from P6g9YHK6/SunnyPilot-TeslaHW1 (MIT):
-- the car's own GPS (MCU_locationStatus) into CarStateSP, for navigation without a modem
-- the follow distance dial (STW_ACTN_RQ.DTR_Dist_Rq) into CarStateSP
-- blind spots from the ultrasonic parking sensors on Model S HW1
-
-All read-only: nothing here is sent to the car.
 """
 import copy
 import math
 from enum import StrEnum
 
 from opendbc.car import Bus, create_button_events, structs
+from opendbc.can import CANDefine
 from opendbc.can.parser import CANParser
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.tesla.values import CAR, DBC, CANBUS
+from opendbc.sunnypilot.car.tesla.autopilot_off_relay import AUTOPILOT_OFF_SIGNALS
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 
 ButtonType = structs.CarState.ButtonEvent.Type
 
-FOLLOW_DISTANCE = {0: 1, 33: 2, 66: 3, 100: 4, 133: 5, 166: 6, 200: 7}  # STW_ACTN_RQ.DTR_Dist_Rq, 255 is SNA
-
 STALK_FWD = 1  # STW_ACTN_RQ.SpdCtrlLvr_Stat: push away
 STALK_RWD = 2  # pull
+FOLLOW_DISTANCE = {0: 1, 33: 2, 66: 3, 100: 4, 133: 5, 166: 6, 200: 7}  # STW_ACTN_RQ.DTR_Dist_Rq, 255 is SNA
 STALK_UP = (4, 16)    # UP_2ND (to the next 5), UP_1ST (+1)
 STALK_DOWN = (8, 32)  # DN_2ND, DN_1ST
 
@@ -49,6 +43,8 @@ BSM_MAX_AGE_S = 0.5  # older sensor frames count as nothing
 
 
 class CarStateExt:
+  can_define: CANDefine
+
   def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP):
     self.CP = CP
     self.CP_SP = CP_SP
@@ -63,6 +59,9 @@ class CarStateExt:
     # set speed follow: the latest real stalk frame, which a press copies, and the car's speed units
     self.stw_actn_rq: dict[str, float] = {}
     self.stw_actn_rq_ts = 0
+    self.ap_status: dict[str, float] = {}
+    self.ap_status_ts = 0
+    self.autopilot_off_msgs: dict[str, tuple[dict[str, float], int]] = {name: ({}, 0) for name in AUTOPILOT_OFF_SIGNALS}
     self.speed_units: str | None = None
     self.stalk_up_prev = False
     self.stalk_down_prev = False
@@ -157,10 +156,18 @@ class CarStateExt:
     self.stalk_up_prev, self.stalk_down_prev = up, down
     return events
 
-  def update(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser]) -> None:
-    button_events: list[structs.CarState.ButtonEvent] = []
+  def update_button_events(self, ret: structs.CarState, cp_chassis: CANParser, events: list[structs.CarState.ButtonEvent]) -> None:
+    # carState is a capnp builder: assign the list once. Re-reading ret.buttonEvents to append to it copies events
+    # from a list that the assignment replaces, and they come out blank (unknown, not pressed).
+    if self.CP_SP.flags & TeslaFlagsSP.MADS_STALK:
+      events = [*events, *self.update_mads_stalk(ret, cp_chassis)]
+    if self.CP_SP.flags & TeslaFlagsSP.SET_SPEED_FOLLOW:
+      events = [*events, *self.update_set_speed_stalk(cp_chassis)]
+    ret.buttonEvents = events
 
-    if self.CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS:
+  def update_ext(self, ret: structs.CarState, ret_sp: structs.CarStateSP, can_parsers: dict[StrEnum, CANParser]) -> None:
+    button_events: list[structs.CarState.ButtonEvent] = []
+    if Bus.adas in can_parsers:
       cp_adas = can_parsers[Bus.adas]
 
       prev_active_touch_points = self.active_touch_points
@@ -175,24 +182,40 @@ class CarStateExt:
         finger_count = 5
 
       if finger_count is not None:
-        button_events = create_button_events(self.active_touch_points, prev_active_touch_points,
-                                             {finger_count: ButtonType.lkas})
+        button_events = create_button_events(self.active_touch_points, prev_active_touch_points, {finger_count: ButtonType.lkas})
 
-    cp_chassis = can_parsers[Bus.chassis]
-    if self.CP_SP.flags & TeslaFlagsSP.MADS_STALK:
-      button_events = [*button_events, *self.update_mads_stalk(ret, cp_chassis)]
-    if self.CP_SP.flags & TeslaFlagsSP.SET_SPEED_FOLLOW:
-      button_events = [*button_events, *self.update_set_speed_stalk(cp_chassis)]
+    if self.CP_SP.flags & (TeslaFlagsSP.MADS_STALK | TeslaFlagsSP.SET_SPEED_FOLLOW):
+      self.update_button_events(ret, can_parsers[Bus.chassis], button_events)
+    elif button_events:
+      ret.buttonEvents = button_events
+
+    if self.CP.carFingerprint in HW1_CARS:
+      self.update_car_gps(ret_sp, can_parsers[Bus.chassis])
+      ret_sp.accFollowDistance = FOLLOW_DISTANCE.get(int(can_parsers[Bus.chassis].vl["STW_ACTN_RQ"]["DTR_Dist_Rq"]), 0)
+    if self.CP.carFingerprint in BSM_CARS:
+      self.update_blind_spots(ret, can_parsers[Bus.chassis])
 
     cp_party = can_parsers[Bus.party]
 
     cp_ap_party = can_parsers[Bus.ap_party]
 
-    try:
-      # legacy platforms (Model S/X HW1-HW3) may not carry DI_state/DAS_status on the
-      # party bus; skip speed-limit extraction instead of crashing carstate
+    if "DI_state" in self.can_define.dv:
       speed_units = self.can_define.dv["DI_state"]["DI_speedUnits"].get(int(cp_party.vl["DI_state"]["DI_speedUnits"]), None)
-      self.speed_units = speed_units
+    else:
+      # HW3 Model S/X: DI_state is only in the chassis DBC, where update_legacy reads it too
+      cp_chassis = can_parsers[Bus.chassis]
+      speed_units = self.can_defines["DI_state"]["DI_speedUnits"].get(int(cp_chassis.vl["DI_state"]["DI_speedUnits"]), None)
+    self.speed_units = speed_units
+    if self.CP.carFingerprint in HW1_CARS:
+      # the latest real AutopilotStatus, passed on to the car (ap_status_relay.py)
+      self.ap_status = copy.copy(cp_ap_party.vl["AutopilotStatus"])
+      self.ap_status_ts = cp_ap_party.ts_nanos["AutopilotStatus"]["DAS_statusCounter"]
+      # same for the messages that say Autopilot is off (autopilot_off_relay.py)
+      self.autopilot_off_msgs = {name: (copy.copy(cp_ap_party.vl[name]), cp_ap_party.ts_nanos[name][signal])
+                                 for name, signal in AUTOPILOT_OFF_SIGNALS.items()}
+      ret_sp.speedLimit = self.hw1_speed_limit(cp_ap_party, speed_units)
+      return
+    try:
       speed_limit = cp_ap_party.vl["DAS_status"]["DAS_fusedSpeedLimit"]
       if self.can_define.dv["DAS_status"]["DAS_fusedSpeedLimit"].get(int(speed_limit), None) in ["NONE", "UNKNOWN_SNA"]:
         ret_sp.speedLimit = 0
@@ -204,19 +227,23 @@ class CarStateExt:
     except (AssertionError, KeyError):
       pass
 
-    if self.CP.carFingerprint in HW1_CARS:
-      cp_chassis = can_parsers[Bus.chassis]
-      self.update_car_gps(ret_sp, cp_chassis)
-      ret_sp.accFollowDistance = FOLLOW_DISTANCE.get(int(cp_chassis.vl["STW_ACTN_RQ"]["DTR_Dist_Rq"]), 0)
-    if self.CP.carFingerprint in BSM_CARS:
-      self.update_blind_spots(ret, can_parsers[Bus.chassis])
-
-    ret.buttonEvents = [*getattr(self, "_stalk_button_events", []), *button_events]
+  @staticmethod
+  def hw1_speed_limit(cp_ap_party: CANParser, speed_units: str | None) -> float:
+    """The limit the AP1 computer fuses from its map and sign camera (AutopilotStatus on HW1, DAS_status elsewhere), m/s or 0."""
+    ts = cp_ap_party.ts_nanos["AutopilotStatus"]["DAS_fusedSpeedLimit"]
+    if ts == 0 or (cp_ap_party._last_update_nanos - ts) * 1e-9 > CAR_GPS_MAX_AGE_S:
+      return 0.  # stale or never seen, it's sent at about 1Hz
+    # the value is scaled by 5, the DBC's NONE (31) and UNKNOWN_SNA (0) are raw; raw 1 (5) is sent while nothing is known
+    raw = round(cp_ap_party.vl["AutopilotStatus"]["DAS_fusedSpeedLimit"] / 5)
+    if raw in (0, 1, 31):
+      return 0.
+    factor = {"KPH": CV.KPH_TO_MS, "MPH": CV.MPH_TO_MS}.get(speed_units or "", 0.)
+    return raw * 5 * factor
 
   @staticmethod
   def get_ap_party_messages(CP: structs.CarParams) -> list[tuple[str, float]]:
-    # no alive check: only drives speed limit features, and must never cause a CAN error
-    return [("AutopilotStatus", math.nan)] if CP.carFingerprint in HW1_CARS else []
+    # no alive check: only drives speed limit and cluster features, and must never cause a CAN error
+    return [(name, math.nan) for name in ("AutopilotStatus", *AUTOPILOT_OFF_SIGNALS)] if CP.carFingerprint in HW1_CARS else []
 
   @staticmethod
   def get_chassis_messages(CP: structs.CarParams) -> list[tuple[str, float]]:
@@ -230,7 +257,7 @@ class CarStateExt:
   def get_parser(CP: structs.CarParams, CP_SP: structs.CarParamsSP) -> dict[StrEnum, CANParser]:
     messages = {}
 
-    if CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS:
+    if CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS and Bus.adas in DBC[CP.carFingerprint]:
       messages[Bus.adas] = CANParser(DBC[CP.carFingerprint][Bus.adas], [], CANBUS.vehicle)
 
     return messages

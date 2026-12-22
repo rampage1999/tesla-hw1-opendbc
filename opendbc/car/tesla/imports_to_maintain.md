@@ -52,7 +52,7 @@ This file tracks all changes from [xnor-tech](https://github.com/xnor-tech) that
 | File | Purpose | HW1-Specific Changes |
 |------|---------|---------------------|
 | `values.py` | Platform configs, safety flags, DBC mapping | `TESLA_MODEL_S_HW1`, `TESLA_MODEL_X_HW1` platform configs, `FLAG_HW1`, `LEGACY_CARS` tuple, Bosch radar DBC mapping |
-| `interface.py` | Car interface, safety config setup | `_get_params_sx()` path, `teslaLegacy` safety model with `FLAG_HW1`, HW1 bus routing |
+| `interface.py` | Car interface, safety config setup | `_get_params_sx()` path, `teslaLegacy` safety model with `FLAG_HW1`, HW1 bus routing, HW1 `MADS_STALK` flag |
 | `carstate.py` | CAN signal parsing | `update_legacy()` method, HW1 blinker fix (`STW_ACTN_RQ`), HW1 bus routing, `TeslaLegacyParams.NO_SDM1` |
 | `carcontroller.py` | Steering/longitudinal control | `TeslaCANRaven` packer for HW1, HW1 skips `create_steering_allowed` (no APS_eacMonitor) |
 | `radar_interface.py` | Radar data parsing | Bosch radar for HW1 (`BOSCH_RADAR_CARS`), 8Hz trigger fix, `last_radar_data` caching |
