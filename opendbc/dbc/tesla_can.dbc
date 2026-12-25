@@ -421,6 +421,16 @@ BO_ 536 MCU_chassisControl: 8 GTW
  SG_ MCU_chassisControlCounter : 52|4@1+ (1,0) [0|0] "" NEO
  SG_ MCU_chassisControlChecksum : 56|8@1+ (1,0) [0|0] "" NEO
 
+BO_ 776 UI_rideHeightRequest: 8 UI
+ SG_ UI_rideHeightByte0 : 0|8@1+ (1,0) [0|255] "" NEO
+ SG_ UI_rideHeightByte1 : 8|8@1+ (1,0) [0|255] "" NEO
+ SG_ UI_rideHeightByte2 : 16|8@1+ (1,0) [0|255] "" NEO
+ SG_ UI_rideHeightByte3 : 24|8@1+ (1,0) [0|255] "" NEO
+ SG_ UI_rideHeightByte4 : 32|8@1+ (1,0) [0|255] "" NEO
+ SG_ UI_rideHeightByte5 : 40|8@1+ (1,0) [0|255] "" NEO
+ SG_ UI_rideHeightByte6 : 48|8@1+ (1,0) [0|255] "" NEO
+ SG_ UI_rideHeightByte7 : 56|8@1+ (1,0) [0|255] "" NEO
+
 BO_ 904 MCU_clusterBacklightRequest: 3 NEO
  SG_ MCU_clusterBacklightOn : 7|1@1+ (1,0) [0|1] "" NEO
  SG_ MCU_clusterBrightnessLevel : 8|8@1+ (0.5,0) [0|127.5] "%" NEO
@@ -902,6 +912,7 @@ BO_ 574 PARK_sdi23E: 8 PARK
  SG_ PARK_sdi23ERaw0 : 0|32@1+ (1,0) [0|4294967295] "" DAS,GTW
  SG_ PARK_sdi23ERaw1 : 32|32@1+ (1,0) [0|4294967295] "" DAS,GTW
 
+CM_ BO_ 776 "Sent by the touchscreen ten times a second. The first byte rests at 0x40; picking a ride height raises it by the height number for about two seconds (0x41 Low and 0x44 Very High logged on a Model S HW1, 2026-12-21). The other bytes hold unrelated data.";
 CM_ BO_ 526 "Front ultrasonic distances, left to right, about 25Hz. 500 = nothing in range, 511 = sensor off. Above about 15 km/h only the two corners keep reading. Checksum: the usual Tesla sum (address bytes plus data bytes 0-6). Decoded from a Model S HW1, 2026-11-30.";
 CM_ BO_ 558 "Rear ultrasonic distances, right to left (the opposite order of the front), about 25Hz. 500 = nothing in range, 511 = sensor off. At speed the four outer sensors keep reading. Same checksum as 526.";
 CM_ BO_ 542 "Changes at low speed together with the parking sensors, structure not known. Raw bytes only.";

@@ -14,6 +14,7 @@ from opendbc.can.parser import CANParser
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.tesla.values import CAR, DBC, CANBUS
 from opendbc.sunnypilot.car.tesla.autopilot_off_relay import AUTOPILOT_OFF_SIGNALS
+from opendbc.sunnypilot.car.tesla.body_info import BodyInfo
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -71,6 +72,13 @@ class CarStateExt:
     self.bsm_close_frames = {side: 0 for side in BSM_SENSORS}
     self.bsm_seen_nanos = {side: 0 for side in BSM_SENSORS}
 
+    # body readouts for display, and the screen's ride height request that Auto Height copies (HW1)
+    self.body_info = BodyInfo()
+    self.height_screen_frame: bytes | None = None
+    self.height_screen_age_s = float('inf')
+    self.height_screen_first_bytes: list[int] = []
+    self.auto_height_status: tuple[bool, int, str] = (False, 0, "")  # set by the car controller
+
   def update_blind_spot(self, side: str, cp_chassis: CANParser) -> bool:
     now = cp_chassis._last_update_nanos
     frame_ts, close = 0, False
@@ -95,6 +103,16 @@ class CarStateExt:
   def update_blind_spots(self, ret: structs.CarState, cp_chassis: CANParser) -> None:
     ret.leftBlindspot = self.update_blind_spot("left", cp_chassis)
     ret.rightBlindspot = self.update_blind_spot("right", cp_chassis)
+
+  def update_body(self, ret_sp: structs.CarStateSP, cp_chassis: CANParser, cp_pt: CANParser) -> None:
+    self.body_info.update(ret_sp.body, cp_chassis, cp_pt)
+    ret_sp.body.autoHeightEnabled, ret_sp.body.autoHeightAsked, ret_sp.body.autoHeightResult = self.auto_height_status
+
+    ts = cp_chassis.ts_nanos["UI_rideHeightRequest"]["UI_rideHeightByte0"]
+    if ts != 0:
+      self.height_screen_frame = bytes(int(cp_chassis.vl["UI_rideHeightRequest"][f"UI_rideHeightByte{i}"]) for i in range(8))
+      self.height_screen_age_s = (cp_chassis._last_update_nanos - ts) * 1e-9
+    self.height_screen_first_bytes = [int(b) for b in cp_chassis.vl_all["UI_rideHeightRequest"]["UI_rideHeightByte0"]]
 
   @staticmethod
   def update_car_gps(ret_sp: structs.CarStateSP, cp_chassis: CANParser) -> None:
@@ -194,6 +212,8 @@ class CarStateExt:
       ret_sp.accFollowDistance = FOLLOW_DISTANCE.get(int(can_parsers[Bus.chassis].vl["STW_ACTN_RQ"]["DTR_Dist_Rq"]), 0)
     if self.CP.carFingerprint in BSM_CARS:
       self.update_blind_spots(ret, can_parsers[Bus.chassis])
+    if self.CP.carFingerprint in HW1_CARS:
+      self.update_body(ret_sp, can_parsers[Bus.chassis], can_parsers[Bus.pt])
 
     cp_party = can_parsers[Bus.party]
 
@@ -251,6 +271,9 @@ class CarStateExt:
     messages = [("MCU_locationStatus", math.nan), ("UI_gpsVehicleSpeed", math.nan)] if CP.carFingerprint in HW1_CARS else []
     if CP.carFingerprint in BSM_CARS:
       messages += [("PARK_sdiFront", math.nan), ("PARK_sdiRear", math.nan)]
+    if CP.carFingerprint in HW1_CARS:
+      names = {name for name, _ in messages}
+      messages += [m for m in BodyInfo.get_messages() if m[0] not in names]
     return messages
 
   @staticmethod

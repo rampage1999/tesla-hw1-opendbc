@@ -33,7 +33,7 @@
 #define SAFETY_HYUNDAI_CANFD 28U
 #define SAFETY_RIVIAN 33U
 #define SAFETY_VOLKSWAGEN_MEB 34U
-#define SAFETY_TESLA_LEGACY 39U  // sunnypilot: Tesla Model S/X HW1-HW3, a release mode
+#define SAFETY_TESLA_LEGACY 39U
 
 // Safety modes available only in debug builds
 #ifdef ALLOW_DEBUG
@@ -74,7 +74,7 @@
 
 #define MAX_ADDR_CHECK_MSGS 3U
 // max number of RX checks in a safety config; their dynamic state is shared by all safety modes
-#define MAX_RX_CHECKS 12U
+#define MAX_RX_CHECKS 13U
 #define MAX_SAMPLE_VALS 6
 // used to represent floating point vehicle speed in a sample_t
 #define VEHICLE_SPEED_FACTOR 1000.0f
@@ -374,6 +374,10 @@ typedef struct {
   uint8_t tesla_legacy_ap_off_seen[2];
   uint8_t tesla_legacy_ap_off_copy_frames[2];
   bool tesla_legacy_ap_off_cleared[2];         // cleared while engaged, so it may stay cleared until the ECU drops it
+  uint8_t tesla_legacy_height_screen[2][8];  // HW1 Auto Height: the two latest real height requests from the screen
+  uint8_t tesla_legacy_height_screen_count;
+  uint8_t tesla_legacy_height_budget;      // requests left until the next real frame
+  uint8_t tesla_legacy_gear;                    // DI_torque2 DI_gear: 1 P, 2 R, 3 N, 4 D
 
   bool volkswagen_set_button_prev;
   bool volkswagen_resume_button_prev;
@@ -437,6 +441,7 @@ typedef struct {
   bool tesla_legacy_hw1_stock_long;  // HW1 with the stock ACC driving: only cancel may be sent
   bool tesla_legacy_mads_stalk;
   bool tesla_legacy_set_speed_follow;
+  bool tesla_legacy_auto_height;
   uint32_t tesla_legacy_chassis_bus;
   uint32_t tesla_legacy_das_control_msg;
   uint32_t tesla_legacy_di_torque1_msg;
@@ -445,6 +450,7 @@ typedef struct {
   bool toyota_alt_brake;
   bool toyota_stock_longitudinal;
   bool toyota_lta;
+  bool toyota_enhanced_bsm;
   int toyota_dbc_eps_torque_factor;   // conversion factor for STEER_TORQUE_EPS in %: see dbc file
 
   bool volkswagen_longitudinal;

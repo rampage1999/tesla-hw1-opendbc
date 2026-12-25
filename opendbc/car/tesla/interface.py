@@ -101,11 +101,8 @@ class CarInterface(CarInterfaceBase):
     if candidate == CAR.TESLA_MODEL_X:
       stock_cp.dashcamOnly = False
 
-    # HAS_VEHICLE_BUS enables the vehicle-bus parser; only valid for platforms whose
-    # dbc dict carries Bus.adas (Model 3/Y with the infotainment harness). Legacy
-    # Model S/X and plain Model S/X have no adas bus and must never set this flag.
-    # candidate may be a plain str (docs/fuzz paths), so resolve via the DBC map.
-    if candidate is not None and Bus.adas in DBC.get(str(candidate), {}) and 0x3DF in fingerprint.get(1, {}):
+    # the legacy Model S/X DBCs have no vehicle bus to read it from
+    if 0x3DF in fingerprint[1] and candidate not in LEGACY_CARS:
       ret.flags |= TeslaFlagsSP.HAS_VEHICLE_BUS.value
       ret.safetyParam |= TeslaSafetyFlagsSP.HAS_VEHICLE_BUS
 

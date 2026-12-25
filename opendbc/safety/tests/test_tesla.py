@@ -1269,5 +1269,171 @@ class TestTeslaLegacyHW1SetSpeedFollow(unittest.TestCase):
     self.assertNotEqual(-1, self.safety.safety_fwd_hook(0, 0x45))
 
 
+class TestTeslaLegacyHW1CruiseState(unittest.TestCase):
+  # DI_cruiseState is a 4 bit signal; only 2, 3, 4, 6 and 7 mean the car's cruise is on
+  ENGAGED = (2, 3, 4, 6, 7)
+
+  def setUp(self):
+    self.safety = libsafety_py.libsafety
+    self.safety.set_current_safety_param_sp(0)
+    self.assertEqual(0, self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(TeslaSafetyFlags.FLAG_HW1)))
+    self.safety.init_tests()
+
+  def _cruise(self, state):
+    self.assertTrue(self.safety.safety_rx_hook(common.make_msg(0, 0x368, 8, bytes([0, state << 4]) + bytes(6))))
+
+  def test_every_value(self):
+    for state in range(16):
+      with self.subTest(state=state):
+        self._cruise(0)
+        self._cruise(state)
+        engaged = state in self.ENGAGED
+        self.assertEqual(engaged, self.safety.get_cruise_engaged_prev())
+        self.assertEqual(engaged, self.safety.get_controls_allowed())
+
+  def test_undefined_values_never_alias_to_engaged(self):
+    # 10 used to read as 2 (ENABLED), 11 as STANDSTILL, and so on
+    for state in (10, 11, 12, 14, 15):
+      with self.subTest(state=state):
+        self._cruise(0)
+        self._cruise(state)
+        self.assertFalse(self.safety.get_controls_allowed())
+
+
+class TestTeslaLegacyHW1AutoHeight(unittest.TestCase):
+  # real UI_rideHeightRequest frames from a Model S HW1 (2026-12-21), the screen idle
+  REAL = [bytes.fromhex(h) for h in ("405b306844038000", "405b30684400f600")]
+  GEAR_P, GEAR_R, GEAR_N, GEAR_D = 1, 2, 3, 4
+  FLAGS_SP = TeslaSafetyFlagsSP.MADS_STALK | TeslaSafetyFlagsSP.AUTO_HEIGHT
+
+  def _init_safety(self, param_sp=FLAGS_SP, hw=TeslaSafetyFlags.FLAG_HW1, long=False):
+    self.safety = libsafety_py.libsafety
+    self.safety.set_current_safety_param_sp(param_sp)
+    flags = hw | (TeslaSafetyFlags.LONG_CONTROL if long else 0)
+    self.assertEqual(0, self.safety.set_safety_hooks(CarParams.SafetyModel.teslaLegacy, int(flags)))
+    self.safety.init_tests()
+
+  def setUp(self):
+    self._init_safety()
+    self._gear(self.GEAR_P)
+    self._speed(0)
+    self._real(self.REAL[0])
+
+  def _gear(self, gear):
+    self.safety.safety_rx_hook(common.make_msg(0, 0x118, 6, bytes([0, gear << 4, 0, 0, 0, 0])))
+
+  def _speed(self, kph):
+    raw = int(kph * 100)
+    self.safety.safety_rx_hook(common.make_msg(0, 0x155, 8, bytes([0, 0, 0, 0, 0, raw >> 8, raw & 0xFF, 0])))
+
+  def _gas(self, pressed):
+    self.safety.safety_rx_hook(common.make_msg(0, 0x108, 8, bytes([0] * 6 + [100 if pressed else 0, 0])))
+
+  def _real(self, dat):
+    self.safety.safety_rx_hook(common.make_msg(0, 0x308, 8, dat))
+
+  def _request(self, level, real=None, bus=0, edit=None):
+    dat = bytearray(real or self.REAL[0])
+    dat[0] = 0x40 + level
+    if edit:
+      edit(dat)
+    return common.make_msg(bus, 0x308, 8, bytes(dat))
+
+  def _tx(self, msg):
+    return self.safety.safety_tx_hook(msg)
+
+  def test_request_in_park(self):
+    for level in (1, 2, 3, 4):
+      with self.subTest(level=level):
+        self._real(self.REAL[0])
+        self.assertTrue(self._tx(self._request(level)))
+
+  def test_request_in_drive_at_standstill(self):
+    self._gear(self.GEAR_D)
+    self.assertTrue(self._tx(self._request(2)))
+    self._gas(True)
+    self._real(self.REAL[0])
+    self.assertFalse(self._tx(self._request(2)))
+
+  def test_not_in_reverse_or_neutral(self):
+    for gear in (self.GEAR_R, self.GEAR_N, 0, 7):
+      with self.subTest(gear=gear):
+        self._gear(gear)
+        self._real(self.REAL[0])
+        self.assertFalse(self._tx(self._request(1)))
+
+  def test_not_moving(self):
+    self._speed(1)
+    self._real(self.REAL[0])
+    self.assertFalse(self._tx(self._request(1)))
+
+  def test_not_while_engaged(self):
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(self._request(1)))
+    self.safety.set_controls_allowed(False)
+    self.safety.set_controls_allowed_lateral(True)
+    self._real(self.REAL[0])
+    self.assertFalse(self._tx(self._request(1)))
+
+  def test_only_real_levels(self):
+    for byte0 in (0x00, 0x40, 0x45, 0x47, 0x41 | 0x80, 0x31, 0xFF):
+      with self.subTest(byte0=byte0):
+        self._real(self.REAL[0])
+        self.assertFalse(self._tx(self._request(0, edit=lambda d, b=byte0: d.__setitem__(0, b))))
+
+  def test_must_copy_a_real_frame(self):
+    for byte in range(1, 8):
+      with self.subTest(byte=byte):
+        self._real(self.REAL[0])
+        self.assertFalse(self._tx(self._request(1, edit=lambda d, i=byte: d.__setitem__(i, d[i] ^ 0x01))))
+    # either of the two latest real frames
+    self._real(self.REAL[1])
+    self.assertTrue(self._tx(self._request(1, real=self.REAL[0])))
+    self.assertTrue(self._tx(self._request(1, real=self.REAL[1])))
+
+  def test_not_while_the_driver_taps(self):
+    tap = bytearray(self.REAL[0])
+    tap[0] = 0x42
+    self._real(bytes(tap))
+    self.assertFalse(self._tx(self._request(1)))
+
+  def test_rate_limited_per_real_frame(self):
+    for _ in range(8):
+      self.assertTrue(self._tx(self._request(1)))
+    self.assertFalse(self._tx(self._request(1)))
+    self._real(self.REAL[0])
+    self.assertTrue(self._tx(self._request(1)))
+
+  def test_no_real_frame_yet(self):
+    self._init_safety()
+    self._gear(self.GEAR_P)
+    self._speed(0)
+    self.assertFalse(self._tx(self._request(1)))
+
+  def test_only_bus_0(self):
+    self.assertFalse(self._tx(self._request(1, bus=2)))
+
+  def test_openpilot_longitudinal(self):
+    self._init_safety(long=True)
+    self._gear(self.GEAR_P)
+    self._speed(0)
+    self._real(self.REAL[0])
+    self.assertTrue(self._tx(self._request(1)))
+
+  def test_off_without_the_flag_or_on_other_cars(self):
+    for param_sp, hw in ((TeslaSafetyFlagsSP.MADS_STALK, TeslaSafetyFlags.FLAG_HW1),
+                         (TeslaSafetyFlagsSP.AUTO_HEIGHT, TeslaSafetyFlags.FLAG_HW1),  # needs the HW1 stalk scheme too
+                         (self.FLAGS_SP, TeslaSafetyFlags.FLAG_HW2)):
+      with self.subTest(param_sp=param_sp, hw=hw):
+        self._init_safety(param_sp, hw)
+        self._gear(self.GEAR_P)
+        self._speed(0)
+        self._real(self.REAL[0])
+        self.assertFalse(self._tx(self._request(1)))
+
+  def test_screen_frame_reaches_the_car(self):
+    self.assertNotEqual(-1, self.safety.safety_fwd_hook(0, 0x308))
+
+
 if __name__ == "__main__":
   unittest.main()

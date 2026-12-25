@@ -15,6 +15,9 @@ from opendbc.sunnypilot.car.tesla.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.tesla.ap_status_relay import ApStatusRelay, ap_status_checksum
 from opendbc.sunnypilot.car.tesla.autopilot_off_relay import AUTOPILOT_OFF_SIGNALS, AutopilotOffRelay, das_status2_checksum
 from opendbc.sunnypilot.car.tesla.values import TeslaFlagsSP, TeslaSafetyFlagsSP
+from opendbc.sunnypilot.car.tesla.auto_height import AutoHeight, REQUEST_COPIES, heights_from_params
+from opendbc.sunnypilot.car.tesla.body_info import BodyInfo, country_code, picked_height
+from opendbc.sunnypilot.car.tesla.steer_handover import EASE_FRAMES, EASE_START, PUSH_FRAMES, QUIET_FRAMES, STEADY_FRAMES, SteerHandover
 
 Ecu = CarParams.Ecu
 
@@ -228,8 +231,8 @@ class TestCarGps(unittest.TestCase):
         self.assertEqual(-1., ret.carGpsBearing)
 
   def test_chassis_messages_only_on_hw1(self):
-    # car GPS on both HW1 cars, the parking sensors (blind spots) only on the Model S where they were checked
-    for candidate, count in ((CAR.TESLA_MODEL_S_HW1, 4), (CAR.TESLA_MODEL_X_HW1, 2), (CAR.TESLA_MODEL_S_HW2, 0)):
+    # car GPS and the body readouts (with the parking sensors) on both HW1 cars, nothing on the others
+    for candidate, count in ((CAR.TESLA_MODEL_S_HW1, 9), (CAR.TESLA_MODEL_X_HW1, 9), (CAR.TESLA_MODEL_S_HW2, 0)):
       self.assertEqual(count, len(CarStateExt.get_chassis_messages(CarInterface.get_non_essential_params(candidate))))
 
 
@@ -611,3 +614,374 @@ class TestFollowDistanceDial(unittest.TestCase):
     from opendbc.can import CANDefine
     dv = CANDefine("tesla_can").dv["STW_ACTN_RQ"]["DTR_Dist_Rq"]
     self.assertEqual({raw: f"ACC_DIST_{n}" for raw, n in FOLLOW_DISTANCE.items()}, {k: v for k, v in dv.items() if v != "SNA"})
+
+
+class TestBodyInfo(unittest.TestCase):
+  # laid out like a Model S HW1's (2026-12-21): outside SNA in BODY_R1, so GTW_ESP1 gives it
+  FRAMES = {
+    0x283: "00000000005c00ff",  # BODY_R1, cabin 23 C
+    0x208: "002d000000000000",  # GTW_ESP1, -17.5 C
+  }
+
+  def setUp(self):
+    self.cp_chassis = CANParser("tesla_can", BodyInfo.get_messages(), 0)
+    self.cp_pt = CANParser("tesla_can", [("DI_torque1", math.nan)], 0)
+    self.packer = CANPacker("tesla_can")
+    self.t = 1_000_000_000
+
+  def _copy(self, frames, dt=0.01):
+    self.t += int(dt * 1e9)
+    msgs = [(addr, bytes.fromhex(dat) if isinstance(dat, str) else dat, 0) for addr, dat in frames]
+    self.cp_chassis.update([(self.t, msgs)])
+    self.cp_pt.update([(self.t, msgs)])
+
+  def _pack(self, name, values):
+    addr, dat, _ = self.packer.make_can_msg(name, 0, values)
+    return addr, dat
+
+  def _body(self, info=None):
+    body = CarStateSP_().body
+    (info or BodyInfo()).update(body, self.cp_chassis, self.cp_pt)
+    return body
+
+  def test_nothing_received(self):
+    body = self._body()
+    self.assertTrue(body.valid)
+    for name in ("cabinTemp", "outsideTemp", "accelPedal", "motorTorque", "motorRpm", "brakeStroke"):
+      self.assertTrue(math.isnan(getattr(body, name)), name)
+    self.assertFalse(body.configValid)
+    self.assertEqual(([], [], 0), (body.parkSensorsFront, body.parkSensorsRear, body.screenHeight))
+
+  def test_temperatures(self):
+    self._copy([(0x283, self.FRAMES[0x283]), (0x208, self.FRAMES[0x208])])
+    body = self._body()
+    self.assertAlmostEqual(23., body.cabinTemp)
+    self.assertAlmostEqual(-17.5, body.outsideTemp)
+    self._copy([self._pack("BODY_R1", {"AirTemp_Insd": 21.5, "AirTemp_Outsd": 4.})])
+    self.assertAlmostEqual(4., self._body().outsideTemp)
+
+  def test_temperatures_sna_and_stale(self):
+    self._copy([self._pack("BODY_R1", {"AirTemp_Insd": 63.75, "AirTemp_Outsd": 87.5}), self._pack("GTW_ESP1", {"GTW_ambientTemperature": 87.5})])
+    body = self._body()
+    self.assertTrue(math.isnan(body.cabinTemp) and math.isnan(body.outsideTemp))
+    self._copy([self._pack("BODY_R1", {"AirTemp_Insd": 20.})])
+    self._copy([], dt=6.)
+    self.assertTrue(math.isnan(self._body().cabinTemp))
+
+  def test_pedal_and_motor(self):
+    self._copy([self._pack("DI_torque1", {"DI_pedalPos": 40., "DI_torqueMotor": -20.5, "DI_motorRPM": 3200})])
+    body = self._body()
+    self.assertAlmostEqual(0.4, body.accelPedal, places=3)
+    self.assertEqual((-20.5, 3200.), (body.motorTorque, body.motorRpm))
+    self._copy([self._pack("DI_torque1", {"DI_pedalPos": 102., "DI_torqueMotor": -1024., "DI_motorRPM": -32768})])
+    body = self._body()
+    self.assertTrue(math.isnan(body.accelPedal) and math.isnan(body.motorTorque) and math.isnan(body.motorRpm))
+
+  def test_brake_stroke(self):
+    self._copy([self._pack("IBST_status", {"IBST_brakeInputStroke": 12.9})])
+    self.assertAlmostEqual(12.9, self._body().brakeStroke, places=1)
+    self._copy([self._pack("IBST_status", {"IBST_brakeInputStroke": -0.5})])
+    self.assertEqual(0., self._body().brakeStroke)
+
+  def test_configuration(self):
+    self._copy([self._pack("GTW_carConfig", {"GTW_airSuspensionInstalled": 1, "GTW_fourWheelDrive": 0, "GTW_rhd": 0, "GTW_country": 0x4348})])
+    body = self._body()
+    self.assertTrue(body.configValid and body.airSuspension)
+    self.assertFalse(body.dualMotor or body.rightHandDrive)
+    self.assertEqual("CH", body.country)
+    self.assertEqual(("GB", ""), (country_code(0x4742), country_code(0)))
+
+  def test_parking_sensors_left_to_right(self):
+    sides = ("LeftCorner", "Left", "LeftCenter", "RightCenter", "Right", "RightCorner")
+    front = {f"PARK_sdiFront{s}": 500 for s in sides}
+    rear = {f"PARK_sdiRear{s}": 500 for s in sides}
+    front["PARK_sdiFrontLeftCorner"] = 100
+    rear["PARK_sdiRearRightCorner"] = 199
+    self._copy([self._pack("PARK_sdiFront", front), self._pack("PARK_sdiRear", rear)])
+    body = self._body()
+    self.assertEqual([100, 500, 500, 500, 500, 500], body.parkSensorsFront)
+    self.assertEqual([500, 500, 500, 500, 500, 199], body.parkSensorsRear)
+
+  def test_ride_height_tap_is_kept(self):
+    info = BodyInfo()
+    self._copy([self._pack("UI_rideHeightRequest", {"UI_rideHeightByte0": 0x40})])
+    self.assertEqual(0, self._body(info).screenHeight)
+    self._copy([self._pack("UI_rideHeightRequest", {"UI_rideHeightByte0": 0x44})])
+    self.assertEqual(4, self._body(info).screenHeight)
+    self._copy([self._pack("UI_rideHeightRequest", {"UI_rideHeightByte0": 0x40})])
+    self.assertEqual(4, self._body(info).screenHeight)
+    self.assertEqual([0, 1, 2, 3, 4, 0, 0, 0, 0], [picked_height(b) for b in (0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x00, 0x47, 0xC1)])
+
+
+class TestAutoHeight(unittest.TestCase):
+  REAL = bytes.fromhex("405b306844038000")
+  G = CarState.GearShifter
+
+  def setUp(self):
+    self.ah = AutoHeight()
+    self.copies_sent = []
+
+  def _run(self, gear, frames=1, v=0., gas=False, engaged=False, screen_frame=REAL, age=0.05, screen_first_bytes=None, park=1, drive=2):
+    for _ in range(frames):
+      self.copies_sent += self.ah.update(gear, v, gas, engaged, screen_frame, age, screen_first_bytes or [], park, drive)
+
+  def test_no_request_on_start_in_park(self):
+    self._run(self.G.park, 300)
+    self.assertEqual([], self.copies_sent)
+
+  def test_park_burst(self):
+    self._run(self.G.drive, 10)
+    self._run(self.G.park, 400)
+    self.assertEqual(REQUEST_COPIES, len(self.copies_sent))
+    self.assertTrue(all(addr == 0x308 and dat == bytes([0x41]) + self.REAL[1:] and bus == 0 for addr, dat, bus in self.copies_sent))
+    self.assertIn("Asked for Low after the shift into Park", self.ah.result)
+    self.assertEqual(1, self.ah.height)
+
+  def test_burst_is_50hz(self):
+    self._run(self.G.drive)
+    self._run(self.G.park, 20)
+    self.assertEqual(10, len(self.copies_sent))
+
+  def test_drive_burst_from_park(self):
+    self._run(self.G.park, 10)
+    self._run(self.G.drive, 400)
+    self.assertEqual(REQUEST_COPIES, len(self.copies_sent))
+    self.assertTrue(all(dat[0] == 0x42 for _, dat, _ in self.copies_sent))
+
+  def test_drive_not_after_reverse_or_moving(self):
+    self._run(self.G.park, 10)
+    self._run(self.G.reverse, 10)
+    self._run(self.G.drive, 300)
+    self.assertEqual([], self.copies_sent)
+    self.setUp()
+    self._run(self.G.park, 10)
+    self._run(self.G.neutral, 10, v=1.)
+    self._run(self.G.drive, 300)
+    self.assertEqual([], self.copies_sent)
+
+  def test_neutral_keeps_drive_armed(self):
+    self._run(self.G.park, 10)
+    self._run(self.G.neutral, 50)
+    self._run(self.G.drive, 300)
+    self.assertEqual(REQUEST_COPIES, len(self.copies_sent))
+
+  def test_skipped(self):
+    for kwargs in ({"engaged": True}, {"v": 0.5}, {"gas": True}, {"screen_frame": None}, {"age": 1.},
+                   {"screen_frame": bytes.fromhex("425b306844038000")}, {"screen_first_bytes": [0x43]}, {"drive": 0}):
+      with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+        self.setUp()
+        self._run(self.G.park, 10)
+        self._run(self.G.drive, 300, **kwargs)
+        self.assertEqual([], self.copies_sent)
+        self.assertIn("Shift into Drive", self.ah.result)
+
+  def test_gas_only_matters_in_drive(self):
+    self._run(self.G.drive)
+    self._run(self.G.park, 300, gas=True)
+    self.assertEqual(REQUEST_COPIES, len(self.copies_sent))
+
+  def test_stops(self):
+    for gear, kwargs, why in ((self.G.reverse, {}, "left Park"), (self.G.park, {"screen_first_bytes": [0x42]}, "driver picked"),
+                              (self.G.park, {"engaged": True}, "engaged"), (self.G.park, {"v": 0.3}, "moved"),
+                              (self.G.park, {"age": 1.}, "went missing")):
+      with self.subTest(why=why):
+        self.setUp()
+        self._run(self.G.drive)
+        self._run(self.G.park, 20)
+        n = len(self.copies_sent)
+        self._run(gear, 300, **kwargs)
+        self.assertEqual(n, len(self.copies_sent))
+        self.assertIn(why, self.ah.result)
+
+  def test_gas_stops_drive_burst(self):
+    self._run(self.G.park)
+    self._run(self.G.drive, 20)
+    n = len(self.copies_sent)
+    self._run(self.G.drive, 300, gas=True)
+    self.assertEqual(n, len(self.copies_sent))
+    self.assertIn("accelerator", self.ah.result)
+
+  def test_first_known_gear_is_no_shift(self):
+    self._run(self.G.unknown, 10)
+    self._run(self.G.park, 10)
+    self.assertEqual([], self.copies_sent)
+
+  def test_heights_from_params(self):
+    P = SimpleNamespace
+    self.assertEqual((1, 2), heights_from_params([]))
+    self.assertEqual((3, 0), heights_from_params([P(key="TeslaAutoHeightPark", value=b"3"), P(key="TeslaAutoHeightDrive", value=b"0")]))
+    self.assertEqual((1, 2), heights_from_params([P(key="TeslaAutoHeightPark", value=b"7"), P(key="TeslaAutoHeightDrive", value=b"x")]))
+
+
+class TestAutoHeightController(unittest.TestCase):
+  def _interface(self, flags):
+    CP = CarInterface.get_non_essential_params(CAR.TESLA_MODEL_S_HW1)
+    CP_SP = CarInterface.get_non_essential_params_sp(CP, CAR.TESLA_MODEL_S_HW1)
+    CP_SP.flags |= flags
+    return CarInterface(CP, CP_SP)
+
+  def test_only_with_the_flag(self):
+    self.assertIsNone(self._interface(TeslaFlagsSP.MADS_STALK).CC.auto_height)
+    self.assertIsNotNone(self._interface(TeslaFlagsSP.MADS_STALK | TeslaFlagsSP.AUTO_HEIGHT).CC.auto_height)
+
+  def test_status_reaches_car_state(self):
+    from opendbc.car import structs
+    CI = self._interface(TeslaFlagsSP.MADS_STALK | TeslaFlagsSP.AUTO_HEIGHT)
+    CI.update([(1_000_000_000, [])])
+    CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 1_000_000_000)
+    _, cs_sp = CI.update([(1_010_000_000, [])])
+    self.assertTrue(cs_sp.body.autoHeightEnabled)
+    self.assertEqual("Waiting for a shift", cs_sp.body.autoHeightResult)
+
+
+class TestSteerHandover(unittest.TestCase):
+  def setUp(self):
+    self.h = SteerHandover()
+
+  def _run(self, frames, lat=True, torque=0.0):
+    return [self.h.update(lat, torque) for _ in range(frames)]
+
+  def test_quiet_hands_ease_in_right_away(self):
+    self._run(QUIET_FRAMES, lat=False)  # hands already quiet before the engage
+    out = self._run(EASE_FRAMES + 2)
+    self.assertTrue(all(steer for steer, _ in out))
+    shares = [share for _, share in out]
+    self.assertAlmostEqual(EASE_START, shares[0])
+    self.assertEqual(sorted(shares), shares)
+    self.assertEqual(1.0, shares[-1])
+
+  def test_waits_while_the_driver_turns(self):
+    self.assertFalse(any(steer for steer, _ in self._run(100, torque=1.5)))
+    out = self._run(QUIET_FRAMES)
+    self.assertFalse(any(steer for steer, _ in out[:-1]))
+    self.assertTrue(out[-1][0])
+    self.assertAlmostEqual(EASE_START, out[-1][1])
+
+  def test_firm_push_hands_the_wheel_back(self):
+    self._run(QUIET_FRAMES, lat=False)
+    self._run(EASE_FRAMES + 5)
+    out = self._run(PUSH_FRAMES, torque=2.5)
+    self.assertTrue(all(steer for steer, _ in out[:-1]))
+    self.assertFalse(out[-1][0])
+    self.assertFalse(any(steer for steer, _ in self._run(50, torque=1.2)))  # resting hands keep it waiting
+    out = self._run(QUIET_FRAMES)
+    self.assertTrue(out[-1][0])
+    self.assertAlmostEqual(EASE_START, out[-1][1])
+
+  def test_short_or_light_push_keeps_steering(self):
+    self._run(QUIET_FRAMES, lat=False)
+    self._run(EASE_FRAMES + 5)
+    self.assertTrue(all(steer for steer, _ in self._run(PUSH_FRAMES - 1, torque=3.0)))
+    self.assertTrue(all(steer for steer, _ in self._run(200, torque=1.2)))  # a hand resting on the wheel
+    self.assertTrue(all(steer for steer, _ in self._run(STEADY_FRAMES - 1, torque=2.3)))  # medium, not long enough
+    self.assertEqual((True, 1.0), self.h.update(True, 0.0))
+
+  def test_steady_push_hands_the_wheel_back(self):
+    self._run(QUIET_FRAMES, lat=False)
+    self._run(EASE_FRAMES + 5)
+    out = self._run(STEADY_FRAMES, torque=1.8)
+    self.assertTrue(all(steer for steer, _ in out[:-1]))
+    self.assertFalse(out[-1][0])
+
+  def test_disengage_resets(self):
+    self._run(QUIET_FRAMES, lat=False)
+    self._run(EASE_FRAMES + 5)
+    self.assertEqual((False, 1.0), self.h.update(False, 0.0))
+    self.assertAlmostEqual(EASE_START, self.h.update(True, 0.0)[1])
+
+
+class TestSteerHandoverController(unittest.TestCase):
+  def _controller(self, car, coop=True):
+    from opendbc.car import structs
+    CP = CarInterface.get_non_essential_params(car)
+    CP_SP = CarInterface.get_non_essential_params_sp(CP, car)
+    CP_SP.flags |= TeslaFlagsSP.MADS_STALK
+    if coop:
+      CP_SP.flags |= TeslaFlagsSP.COOP_STEERING
+    CI = CarInterface(CP, CP_SP)
+    CI.update([(1_000_000_000, [])])
+    return CI, structs
+
+  def _drive(self, CI, structs, frames, lat, want, torque=0.0, angle=0.0, v=3.0):
+    CC = structs.CarControl(latActive=lat)
+    CC.actuators.steeringAngleDeg = want
+    CI.CS.out.vEgoRaw = v
+    CI.CS.out.vEgo = v
+    CI.CS.out.steeringAngleDeg = angle
+    CI.CS.out.steeringTorque = torque
+    CI.CS.hands_on_level = 0
+    sent = []
+    for _ in range(frames):
+      actuators, _ = CI.CC.update(CC.as_reader(), structs.CarControlSP(), CI.CS, 0)
+      sent.append(actuators.steeringAngleDeg)
+    return sent
+
+  def test_hw1_eases_into_a_far_target(self):
+    CI, structs = self._controller(CAR.TESLA_MODEL_S_HW1)
+    self.assertIsNotNone(CI.CC.steer_handover)
+    self._drive(CI, structs, 40, False, 0.0)
+    sent = self._drive(CI, structs, 140, True, 30.0)[::2]  # steering frames
+    steps = [b - a for a, b in zip([0.0] + sent, sent, strict=False)]
+    self.assertLess(steps[0], 0.5)  # a gentle first move instead of the full 5 deg
+    self.assertLess(steps[2], steps[20])  # speeding up while it eases in
+    self.assertGreater(sum(1 for s in steps if s > 0.01), 20)  # about half a second for 30 deg, not 6 frames
+    self.assertAlmostEqual(30.0, sent[-1], delta=0.5)
+
+  def test_hw1_follows_the_wheel_while_pushed(self):
+    CI, structs = self._controller(CAR.TESLA_MODEL_S_HW1)
+    self._drive(CI, structs, 40, False, 0.0)
+    self._drive(CI, structs, 200, True, 10.0)
+    sent = self._drive(CI, structs, 30, True, 10.0, torque=2.5, angle=-5.0)
+    self.assertEqual(-5.0, sent[-1])
+
+  def test_other_teslas_unchanged(self):
+    CI, _ = self._controller(CAR.TESLA_MODEL_S_HW2)
+    self.assertIsNone(CI.CC.steer_handover)
+
+  def test_hw1_setting_off_steers_as_before(self):
+    CI, structs = self._controller(CAR.TESLA_MODEL_S_HW1, coop=False)
+    self.assertIsNone(CI.CC.steer_handover)
+    self._drive(CI, structs, 40, False, 0.0)
+    sent = self._drive(CI, structs, 4, True, 30.0)[::2]
+    self.assertEqual(5.0, sent[0])  # the full rate step from the first frame
+
+  def _warnings(self, CI, structs, frames, lat, torque=0.0, hands=0):
+    """Whether each frame's steering command is active, and whether the ECU's warnings still reach the car."""
+    CC = structs.CarControl(latActive=lat)
+    CI.CS.out.vEgoRaw = CI.CS.out.vEgo = 10.0
+    CI.CS.out.steeringTorque = torque
+    CI.CS.hands_on_level = hands
+    CI.CS.ap_status = dict(TestHW1ApStatus.REAL)  # a side collision and a severe lane departure warning
+    steering, out = False, []
+    for _ in range(frames):
+      CI.CS.ap_status_ts += 1
+      _, can_sends = CI.CC.update(CC.as_reader(), structs.CarControlSP(), CI.CS, 0)
+      sent = {addr: dat for addr, dat, _ in can_sends}
+      if 0x488 in sent:
+        steering = sent[0x488][2] >> 6 == 1
+      side, lane = sent[0x399][4] & 0x3, sent[0x399][4] >> 5
+      self.assertIn((side, lane), ((2, 4), (0, 0)))
+      out.append((steering, (side, lane) == (2, 4)))
+    return out
+
+  def test_hw1_warnings_hidden_only_while_steering(self):
+    for car in (CAR.TESLA_MODEL_S_HW1, CAR.TESLA_MODEL_X_HW1):
+      with self.subTest(car=car):
+        CI, structs = self._controller(car)
+        self.assertEqual({(False, True)}, set(self._warnings(CI, structs, 20, False, torque=1.5)))
+        # engaged with the hands still turning the wheel: waiting, so the driver sees the warnings
+        self.assertEqual({(False, True)}, set(self._warnings(CI, structs, 100, True, torque=1.5)))
+        # quiet hands: steering starts and the warnings go away with it
+        out = self._warnings(CI, structs, 200, True)
+        self.assertEqual({(False, True), (True, False)}, set(out))
+        self.assertEqual((True, False), out[-1])
+        # a firm push: the warnings are back as soon as the wheel is handed over
+        out = self._warnings(CI, structs, 60, True, torque=2.5)
+        self.assertEqual({(False, True), (True, False)}, set(out))
+        self.assertEqual((False, True), out[-1])
+
+  def test_hw1_warnings_with_the_setting_off(self):
+    CI, structs = self._controller(CAR.TESLA_MODEL_S_HW1, coop=False)
+    self.assertEqual({(False, True)}, set(self._warnings(CI, structs, 20, False)))
+    self.assertEqual({(True, False)}, set(self._warnings(CI, structs, 100, True, torque=2.5)))
+    self.assertEqual({(False, True)}, set(self._warnings(CI, structs, 20, True, hands=3)))

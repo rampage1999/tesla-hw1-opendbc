@@ -3,6 +3,8 @@
 
 #include "opendbc/safety/declarations.h"
 
+// HW1 set speed follow: openpilot may move the car's cruise set speed by pressing the stalk up/down. A press is
+// the latest real STW_ACTN_RQ with only the lever, counter (+1) and CRC changed, sent once per real frame.
 static uint8_t tesla_legacy_stw_crc(const uint8_t *dat) {
   uint8_t crc = 0xFFU;  // CRC-8 SAE J1850 over bytes 0-6
   for (int i = 0; i < 7; i++) {
@@ -103,7 +105,55 @@ static bool tesla_legacy_ap_off_copy_valid(const CANPacket_t *msg, int n) {
   return valid;
 }
 
+// Auto Height (HW1): openpilot may send its own copy of the screen's 0x308 with a ride height in the first byte
+// (0x41 to 0x44). What gets through: the other seven bytes match one of the last two real frames, the screen
+// itself is idle, the car is stopped in Park or stopped in Drive with the accelerator up, nothing is engaged, and no
+// more than a handful of copies go out per real frame.
+#define TESLA_LEGACY_HEIGHT_SCREEN_IDLE 0x40U
+#define TESLA_LEGACY_HEIGHT_BUDGET 8U  // the screen sends at 10Hz, openpilot at 50Hz
+#define TESLA_LEGACY_GEAR_P 1U
+#define TESLA_LEGACY_GEAR_D 4U
+
+static bool tesla_legacy_height_copy_ok(const CANPacket_t *msg) {
+  const uint8_t level = msg->data[0] - TESLA_LEGACY_HEIGHT_SCREEN_IDLE;
+  const bool level_ok = (msg->data[0] > TESLA_LEGACY_HEIGHT_SCREEN_IDLE) && (level >= 1U) && (level <= 4U);
+  const bool screen_idle = (safety.tesla_legacy_height_screen_count > 0U) &&
+                           (safety.tesla_legacy_height_screen[0][0] == TESLA_LEGACY_HEIGHT_SCREEN_IDLE);
+
+  bool same = false;
+  for (int f = 0; f < (int)safety.tesla_legacy_height_screen_count; f++) {
+    bool match = true;
+    for (int i = 1; i < 8; i++) {
+      match = match && (msg->data[i] == safety.tesla_legacy_height_screen[f][i]);
+    }
+    same = same || match;
+  }
+
+  const bool standstill = safety.vehicle_speed.max <= 100;  // 0.1 m/s
+  const bool gear_ok = (safety.tesla_legacy_gear == TESLA_LEGACY_GEAR_P) ||
+                       ((safety.tesla_legacy_gear == TESLA_LEGACY_GEAR_D) && !safety.gas_pressed);
+  const bool engaged = safety.controls_allowed || safety.controls_allowed_lateral;
+
+  return safety_setup.tesla_legacy_auto_height && (msg->bus == 0U) && level_ok && screen_idle && same &&
+         (safety.tesla_legacy_height_budget > 0U) && standstill && gear_ok && !engaged;
+}
+
 static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
+
+  // Auto Height: the gear, and the two latest real height requests from the screen (HW1)
+  if (safety_setup.tesla_legacy_auto_height && (msg->bus == 0U) && (msg->addr == 0x118U)) {
+    safety.tesla_legacy_gear = (msg->data[1] >> 4) & 0x07U;
+  }
+  if (safety_setup.tesla_legacy_auto_height && (msg->bus == 0U) && (msg->addr == 0x308U)) {
+    for (int i = 0; i < 8; i++) {
+      safety.tesla_legacy_height_screen[1][i] = safety.tesla_legacy_height_screen[0][i];
+      safety.tesla_legacy_height_screen[0][i] = msg->data[i];
+    }
+    if (safety.tesla_legacy_height_screen_count < 2U) {
+      safety.tesla_legacy_height_screen_count++;
+    }
+    safety.tesla_legacy_height_budget = (msg->data[0] == TESLA_LEGACY_HEIGHT_SCREEN_IDLE) ? TESLA_LEGACY_HEIGHT_BUDGET : 0U;
+  }
 
   // AutopilotStatus: keep the two latest real frames (HW1, see tesla_legacy_ap_status_copy_valid)
   if (safety_setup.tesla_legacy_hw1 && (msg->bus == 2U) && (msg->addr == 0x399U)) {
@@ -182,8 +232,8 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
   // Cruise
   if (((safety_setup.tesla_legacy_external_panda) && (msg->bus == 0U) && (msg->addr == 0x256U)) ||
      ((!safety_setup.tesla_legacy_external_panda) && (msg->bus == safety_setup.tesla_legacy_chassis_bus) && (msg->addr == 0x368U))) {
-      // Cruise state
-      int cruise_state = (msg->data[1] >> 4) & 0x07U;
+      // Cruise state: all 4 bits, so an undefined 8 to 15 can't pass for an engaged state
+      int cruise_state = (msg->data[1] >> 4) & 0x0FU;
       bool cruise_engaged = (cruise_state == 2) ||  // ENABLED
                             (cruise_state == 3) ||  // STANDSTILL
                             (cruise_state == 4) ||  // OVERRIDE
@@ -202,7 +252,9 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
     safety.tesla_legacy_stw_token = true;
   }
 
-  // STW_ACTN_RQ: SpdCtrlLvr_Stat and VSL_Enbl_Rq (the side button)
+  // HW1 stalk scheme: steering is turned on by a fresh pull of the cruise stalk while cruise is engaged, or by the
+  // stalk's side button (VSL_Enbl_Rq flips on every press). A pull with cruise off only engages cruise. Turning
+  // steering off follows openpilot through the heartbeat, and a firm wheel turn only ends steering, cruise stays.
   if (safety_setup.tesla_legacy_mads_stalk && (msg->bus == 0U) && (msg->addr == 0x45U)) {
     const bool stalk_rwd = (msg->data[0] & 0x3FU) == 2U;  // RWD (pull)
     if (!stalk_rwd) {
@@ -246,7 +298,7 @@ static void tesla_legacy_rx_hook(const CANPacket_t *msg) {
     }
 
     // HW1 Autopark/Summon: the AP1 ECU steers with ANGLE_CONTROL and drives with the APC states of
-    // DAS_control. HW1 has no DI_autoparkState, so its own commands tell us. Like stock LKAS, only a start
+    // DAS_control. HW1 has no DI_autoparkState, so its own commands are the sign. Like stock LKAS, only a start
     // while openpilot isn't engaged counts. It ends once the ECU has stopped and the car's cruise is off: after
     // APC_COMPLETE the ECU still holds the car on the brakes with cruise on until it is in Park, and a gap in
     // DAS_control there faults the cruise control.
@@ -373,6 +425,15 @@ static bool tesla_legacy_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // Auto Height (HW1)
+  if (msg->addr == 0x308U) {
+    if (tesla_legacy_height_copy_ok(msg)) {
+      safety.tesla_legacy_height_budget--;
+    } else {
+      violation = true;
+    }
+  }
+
   for (int n = 0; n < TESLA_LEGACY_AP_OFF_MSGS; n++) {
     if ((msg->addr == TESLA_LEGACY_AP_OFF_ADDR[n]) &&
         (!safety_setup.tesla_legacy_hw1 || (msg->bus != 0U) || !tesla_legacy_ap_off_copy_valid(msg, n))) {
@@ -455,6 +516,7 @@ static safety_config tesla_legacy_init(uint16_t param) {
   const int TESLA_FLAG_HW3 = 32;
   const uint16_t TESLA_PARAM_SP_MADS_STALK = 16;
   const uint16_t TESLA_PARAM_SP_SET_SPEED_FOLLOW = 32;
+  const uint16_t TESLA_PARAM_SP_AUTO_HEIGHT = 64;
 
   // Extract flags
   safety_setup.tesla_legacy_external_panda = GET_FLAG(param, TESLA_FLAG_EXTERNAL_PANDA);
@@ -464,6 +526,7 @@ static safety_config tesla_legacy_init(uint16_t param) {
   safety_setup.tesla_legacy_hw1_stock_long = safety_setup.tesla_legacy_hw1 && !GET_FLAG(param, TESLA_FLAG_LONG_CONTROL);
   safety_setup.tesla_legacy_mads_stalk = safety_setup.tesla_legacy_hw1 && GET_FLAG(safety_setup.current_safety_param_sp, TESLA_PARAM_SP_MADS_STALK);
   safety_setup.tesla_legacy_set_speed_follow = safety_setup.tesla_legacy_hw1 && GET_FLAG(safety_setup.current_safety_param_sp, TESLA_PARAM_SP_SET_SPEED_FOLLOW);
+  safety_setup.tesla_legacy_auto_height = safety_setup.tesla_legacy_mads_stalk && GET_FLAG(safety_setup.current_safety_param_sp, TESLA_PARAM_SP_AUTO_HEIGHT);
 
   // Initialize state variables
   safety.tesla_legacy_stock_aeb = false;
@@ -491,6 +554,9 @@ static safety_config tesla_legacy_init(uint16_t param) {
   for (int i = 0; i < 8; i++) {
     safety.tesla_legacy_stw_last[i] = 0U;
   }
+  safety.tesla_legacy_height_screen_count = 0U;
+  safety.tesla_legacy_height_budget = 0U;
+  safety.tesla_legacy_gear = 0U;
   safety_setup.tesla_legacy_chassis_bus = 0U;
   safety_setup.tesla_legacy_di_torque1_msg = 0x106U;
 
@@ -514,6 +580,7 @@ static safety_config tesla_legacy_init(uint16_t param) {
     {0x399, 0, 8, .check_relay = false},                                  // AutopilotStatus to the car
     {0x389, 0, 8, .check_relay = false},                                  // DAS_status2 to the car
     {0x349, 0, 8, .check_relay = false},                                  // DAS_warningMatrix3 to the car
+    {0x308, 0, 8, .check_relay = false},                                  // UI_rideHeightRequest (Auto Height)
   };
 
   static const CanMsg TESLA_TX_LEGACY_HW1_STOCK_LONG_MSGS[] = {
@@ -523,6 +590,7 @@ static safety_config tesla_legacy_init(uint16_t param) {
     {0x399, 0, 8, .check_relay = false},                                   // AutopilotStatus to the car
     {0x389, 0, 8, .check_relay = false},                                   // DAS_status2 to the car
     {0x349, 0, 8, .check_relay = false},                                   // DAS_warningMatrix3 to the car
+    {0x308, 0, 8, .check_relay = false},                                   // UI_rideHeightRequest (Auto Height)
   };
 
   // Define RX check arrays (keeping them as is)
@@ -561,6 +629,24 @@ static safety_config tesla_legacy_init(uint16_t param) {
     {.msg = {{0x349, 2, 8, 1U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true, .ignore_frequency_check = true}, { 0 }, { 0 }}},   // DAS_warningMatrix3
   };
 
+  // Auto Height also needs the gear and the screen's height request. The screen's frame only gets a long time out:
+  // a touchscreen reboot mid drive must not end openpilot for more than that.
+  static RxCheck tesla_legacy_hw1_auto_height_rx_checks[] = {
+    {.msg = {{0x108, 0, 8, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},  // DI_torque1
+    {.msg = {{0x2b9, 2, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_control
+    {.msg = {{0x370, 0, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // EPAS_sysStatus (25hz)
+    {.msg = {{0x155, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // ESP_private1
+    {.msg = {{0x20a, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // BrakeMessage
+    {.msg = {{0x368, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DI_state
+    {.msg = {{0x488, 2, 4, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // DAS_steeringControl
+    {.msg = {{0x45, 0, 8, 10U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true, .ignore_frequency_check = true}, { 0 }, { 0 }}},   // STW_ACTN_RQ
+    {.msg = {{0x399, 2, 8, 2U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true, .ignore_frequency_check = true}, { 0 }, { 0 }}},   // AutopilotStatus
+    {.msg = {{0x389, 2, 8, 2U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true, .ignore_frequency_check = true}, { 0 }, { 0 }}},   // DAS_status2
+    {.msg = {{0x349, 2, 8, 1U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true, .ignore_frequency_check = true}, { 0 }, { 0 }}},   // DAS_warningMatrix3
+    {.msg = {{0x118, 0, 6, 100U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},  // DI_torque2
+    {.msg = {{0x308, 0, 8, 1U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true, .ignore_frequency_check = true}, { 0 }, { 0 }}},   // UI_rideHeightRequest
+  };
+
   static RxCheck tesla_legacy_hw2_rx_checks[] = {
     {.msg = {{0x370, 0, 8, 25U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // EPAS_sysStatus (25hz)
     {.msg = {{0x155, 0, 8, 50U, .ignore_quality_flag = true, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}},   // ESP_private1
@@ -589,6 +675,12 @@ static safety_config tesla_legacy_init(uint16_t param) {
 
   if (safety_setup.tesla_legacy_hw1) {
     safety_setup.tesla_legacy_di_torque1_msg = 0x108U;
+    if (safety_setup.tesla_legacy_auto_height && safety_setup.tesla_legacy_hw1_stock_long) {
+      return BUILD_SAFETY_CFG(tesla_legacy_hw1_auto_height_rx_checks, TESLA_TX_LEGACY_HW1_STOCK_LONG_MSGS);
+    }
+    if (safety_setup.tesla_legacy_auto_height) {
+      return BUILD_SAFETY_CFG(tesla_legacy_hw1_auto_height_rx_checks, TESLA_TX_LEGACY_HW1_MSGS);
+    }
     if (safety_setup.tesla_legacy_mads_stalk && safety_setup.tesla_legacy_hw1_stock_long) {
       return BUILD_SAFETY_CFG(tesla_legacy_hw1_mads_stalk_rx_checks, TESLA_TX_LEGACY_HW1_STOCK_LONG_MSGS);
     }
